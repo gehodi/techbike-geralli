@@ -2,11 +2,11 @@ import { useState, useEffect, useRef } from 'react'
 import { hoyLocal } from '../utils/fechas'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
-import { Edit, X, Search, Eye, Package, Ban, Save, Plus, Wrench, CheckCircle, AlertTriangle, Lock, Camera, Shield, RefreshCw, Clock, Flame } from 'lucide-react'
+import { Edit, X, Search, Eye, Package, Ban, Save, Plus, Wrench, CheckCircle, AlertTriangle, Lock, Camera, Shield, RefreshCw, Clock, Flame, Pause, Play } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ModalDetalle from '../components/ModalDetalle'
 import ControlesPaginacion from '../components/ControlesPaginacion'
-import { programarOrden, reprogramarOrden, liberarProgramacion, previewPromesa } from '../utils/scheduler'
+import { programarOrden, reprogramarOrden, liberarProgramacion, previewPromesa, pausarOrden, reanudarOrden, minutosDeOrden } from '../utils/scheduler'
 import type { ResultadoProgramacion } from '../utils/scheduler'
 
 interface OrdenServicio {
@@ -34,6 +34,9 @@ interface OrdenServicio {
   descripcion_interna?: string | null
   reclamacion_garantia_id?: number
   numero_reclamacion?: string
+  motivo_suspension?: string | null
+  suspendida_desde?: string | null
+  minutos_avance_registrado?: number
 }
 interface Servicio {
   id: number
@@ -91,6 +94,15 @@ export default function OrdenesInternas() {
   const [totalRegistros, setTotalRegistros] = useState(0)
   const [promesaPreview, setPromesaPreview] = useState<ResultadoProgramacion | null>(null)
   const [calculandoPromesa, setCalculandoPromesa] = useState(false)
+
+  // Estados del modal de Pausa (con total, tope y pendiente en verde)
+  const [showPausarModal, setShowPausarModal] = useState(false)
+  const [pausarOrdenId, setPausarOrdenId] = useState<number | null>(null)
+  const [pausarMotivo, setPausarMotivo] = useState('')
+  const [pausarAvance, setPausarAvance] = useState(0)
+  const [pausarTotalMin, setPausarTotalMin] = useState(0)
+  const [pausandoOrden, setPausandoOrden] = useState(false)
+
   const [formData, setFormData] = useState({
     numero_orden: '', bicicleta_adquirida_id: '', mecanico_id: '',
     estado: 'Pendiente', diagnostico: '', trabajo_realizado: '',
@@ -107,7 +119,6 @@ export default function OrdenesInternas() {
     fetchOrdenes()
   }, [paginaActual, registrosPorPagina, searchTerm, ordenesIndex, filtroTipo])
 
-  // ✅ FCS: asistente de promesa en vivo (interna urgente = prioridad 3, normal = 4)
   useEffect(() => {
     if (!showForm) { setPromesaPreview(null); return }
     const t = setTimeout(async () => {
@@ -165,6 +176,13 @@ export default function OrdenesInternas() {
       }
       let countQuery = supabase.from('ordenes_servicio').select('*', { count: 'exact', head: true })
         .in('tipo_orden', ['interna_bicicleta_usada', 'garantia'])
+
+      if (filtroTipo === 'pausadas') {
+        countQuery = countQuery.eq('estado', 'Suspendida')
+      } else {
+        countQuery = countQuery.neq('estado', 'Suspendida')
+      }
+
       if (orString) countQuery = countQuery.or(orString)
       const { count, error: countError } = await countQuery
       if (countError) throw countError
@@ -174,14 +192,21 @@ export default function OrdenesInternas() {
       let query = supabase
         .from('ordenes_servicio')
         .select(`
-          *, 
-          bicicletas_adquiridas(codigo_inventario, marca, modelo, foto_url), 
+          *,
+          bicicletas_adquiridas(codigo_inventario, marca, modelo, foto_url),
           mecanicos(nombres, apellidos),
           reclamaciones_garantia(id, numero_reclamacion, garantias(bicicletas_adquiridas(codigo_inventario, marca, modelo)))
         `)
         .in('tipo_orden', ['interna_bicicleta_usada', 'garantia'])
         .order('fecha_ingreso', { ascending: false })
         .range(from, to)
+
+      if (filtroTipo === 'pausadas') {
+        query = query.eq('estado', 'Suspendida')
+      } else {
+        query = query.neq('estado', 'Suspendida')
+      }
+
       if (orString) query = query.or(orString)
       const { data, error } = await query
       if (error) throw error
@@ -314,7 +339,6 @@ export default function OrdenesInternas() {
         descripcion_interna: formData.descripcion_interna.trim() || null,
         tipo_orden: 'interna_bicicleta_usada',
         precios_a_costo: true,
-        // ✅ NUEVO: prioridad 3 si es urgente, 4 si es normal (el trigger no la sobrescribe si ya viene set)
         prioridad: formData.es_urgente ? 3 : 4
       }
       if (!editingId) {
@@ -362,12 +386,15 @@ export default function OrdenesInternas() {
           }
         }
       }
+      // ✅ CIERRE 7: edición ya no dispara el motor sobre estados congelados
       if (editingId) {
-        if (formData.estado !== 'Cancelada') {
+        if (formData.estado === 'Pendiente') {
           const r = await reprogramarOrden(editingId, 'Edición de orden interna', formData.mecanico_id ? parseInt(formData.mecanico_id) : undefined)
           if (r.ok) toast.success(`Orden reprogramada: entrega ${r.fechaPrometida} con ${r.mecanicoNombre}`)
           else if (detalleServicios.length === 0) toast('Orden actualizada sin programar: agrega servicios y usa Reprogramar.')
           else toast.error(r.error || 'No se pudo reprogramar')
+        } else if (formData.estado === 'En Proceso') {
+          toast('Orden en proceso: su horario queda congelado y no se reacomoda.')
         }
       } else {
         const r = await programarOrden(ordenId, { mecanicoForzado: formData.mecanico_id ? parseInt(formData.mecanico_id) : undefined })
@@ -383,6 +410,7 @@ export default function OrdenesInternas() {
 
   async function handleEdit(o: OrdenServicio) {
     if (o.estado === 'Completada') { toast.error('No se puede editar una orden completada'); return }
+    if (o.estado === 'Suspendida') { toast.error('No se puede editar una orden pausada. Usa Reanudar primero.'); return }
     if (o.tipo_orden === 'garantia') { toast.error('Las órdenes de garantía no se editan desde aquí'); return }
     setFormData({
       numero_orden: o.numero_orden,
@@ -398,7 +426,6 @@ export default function OrdenesInternas() {
       fecha_entrega_real: o.fecha_entrega_real || '',
       notas: o.notas || '',
       descripcion_interna: o.descripcion_interna || '',
-      // ✅ NUEVO: marcar urgente si la prioridad es 3
       es_urgente: (o.prioridad ?? 4) === 3
     })
     setEditingId(o.id); setShowForm(true); await fetchDetalleOrden(o.id)
@@ -425,12 +452,70 @@ export default function OrdenesInternas() {
     }
   }
 
+  // ✅ CIERRE 2: guarda de Reprogramar en En Proceso (garantía ya NO está bloqueada: es orden normal)
   async function handleReprogramar(o: OrdenServicio) {
+    if (o.estado === 'En Proceso') {
+      toast.error('Orden en proceso: su horario está congelado y no se reprograma. Para mover su hueco hay que pausarla o cancelarla.')
+      return
+    }
     if (!confirm(`¿Reprogramar la orden ${o.numero_orden}?\n\nEl motor recalculará mecánico y fecha de entrega según la capacidad actual.`)) return
     const r = await reprogramarOrden(o.id, 'Reprogramación manual desde tabla')
     if (r.ok) toast.success(`Orden reprogramada: entrega ${r.fechaPrometida} con ${r.mecanicoNombre}`)
     else toast.error(r.error || 'No se pudo reprogramar')
     fetchOrdenes()
+  }
+
+  // ✅ CIERRE 5: modal con total, tope y pendiente en verde (garantía incluida: es orden normal)
+  async function abrirModalPausar(orden: OrdenServicio) {
+    const total = await minutosDeOrden(orden.id)
+    setPausarTotalMin(total)
+    setPausarOrdenId(orden.id)
+    setPausarMotivo('')
+    setPausarAvance(Math.min(orden.minutos_avance_registrado || 0, total))
+    setShowPausarModal(true)
+  }
+
+  async function confirmarPausa() {
+    if (!pausarOrdenId) return
+    if (!pausarMotivo.trim()) { toast.error('Ingresa el motivo de la pausa'); return }
+    setPausandoOrden(true)
+    try {
+      const avance = Math.max(0, Math.min(pausarAvance, pausarTotalMin))
+      const r = await pausarOrden(pausarOrdenId, pausarMotivo, avance, 'sistema')
+      if (r.ok) {
+        toast.success(r.aviso || 'Orden pausada. Su hueco quedó libre para otras órdenes.')
+        setShowPausarModal(false)
+        fetchOrdenes()
+      } else {
+        toast.error(r.error || 'No se pudo pausar la orden')
+      }
+    } catch (error: any) {
+      toast.error('Error al pausar: ' + error.message)
+    } finally {
+      setPausandoOrden(false)
+    }
+  }
+
+  // ✅ Manejo de restanteCero al reanudar
+  async function handleReanudar(o: OrdenServicio) {
+    if (!confirm(`¿Reanudar la orden ${o.numero_orden}?\n\nEl motor la reinsertará en el calendario restando los minutos ya trabajados.`)) return
+    try {
+      const r = await reanudarOrden(o.id)
+      if (r.ok) {
+        if (r.restanteCero) {
+          toast('No queda tiempo pendiente por programar: marca la orden como Completada.', { duration: 6000 })
+        } else if (r.fechaPrometidaAnterior) {
+          toast(`Orden reanudada. Nueva entrega: ${r.fechaPrometida} (antes era ${r.fechaPrometidaAnterior})`, { duration: 5000 })
+        } else {
+          toast.success(`Orden reanudada: entrega ${r.fechaPrometida} con ${r.mecanicoNombre}`)
+        }
+        fetchOrdenes()
+      } else {
+        toast.error(r.error || 'No se pudo reanudar')
+      }
+    } catch (error: any) {
+      toast.error('Error al reanudar: ' + error.message)
+    }
   }
 
   async function abrirModalCompletado(orden: OrdenServicio) {
@@ -559,6 +644,8 @@ export default function OrdenesInternas() {
         .eq('id', completionOrdenId)
       if (errorOrden) throw errorOrden
       await supabase.from('programacion_ordenes').update({ estado: 'completada' }).eq('orden_id', completionOrdenId)
+      // ✅ CIERRE 1: tras completar, el motor recompacta el backlog en la capacidad liberada
+      await liberarProgramacion(completionOrdenId, 'Compactación tras completado')
       if (ordenActual.tipo_orden === 'garantia' && ordenActual.reclamacion_garantia_id) {
         const { error: errorReclamacion } = await supabase
           .from('reclamaciones_garantia')
@@ -642,6 +729,7 @@ export default function OrdenesInternas() {
       case 'En Proceso': return 'bg-blue-100 text-blue-800'
       case 'Completada': return 'bg-green-100 text-green-800'
       case 'Cancelada': return 'bg-red-100 text-red-800'
+      case 'Suspendida': return 'bg-gray-200 text-gray-800'
       default: return 'bg-gray-100 text-gray-800'
     }
   }
@@ -650,7 +738,6 @@ export default function OrdenesInternas() {
     if (tipo === 'garantia') {
       return <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-purple-100 text-purple-800 flex items-center gap-1 w-fit"><Shield className="w-3 h-3" /> Garantía</span>
     }
-    // ✅ NUEVO: badge diferenciado para interna urgente
     if (prioridad === 3) {
       return <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-800 flex items-center gap-1 w-fit"><Flame className="w-3 h-3" /> Interna urgente</span>
     }
@@ -665,7 +752,7 @@ export default function OrdenesInternas() {
   }
   const formatCurrency = (v: number | null | undefined) => {
     if (v === null || v === undefined) return '$0.00'
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v)
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v || 0)
   }
   const fmtMin = (m: number) => `${Math.floor(m / 60)}h ${m % 60}m`
 
@@ -687,7 +774,7 @@ export default function OrdenesInternas() {
         </div>
       </div>
 
-      <div className="flex gap-2">
+      <div className="flex gap-2 flex-wrap">
         <button
           onClick={() => { setFiltroTipo('todas'); setPaginaActual(1) }}
           className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
@@ -702,7 +789,7 @@ export default function OrdenesInternas() {
             filtroTipo === 'interna' ? 'bg-green-600 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <Wrench className="w-4 h-4" /> Reacondicionamiento
+          <Wrench className="w-4 h-4" /> Internas
         </button>
         <button
           onClick={() => { setFiltroTipo('garantia'); setPaginaActual(1) }}
@@ -711,6 +798,14 @@ export default function OrdenesInternas() {
           }`}
         >
           <Shield className="w-4 h-4" /> Garantías
+        </button>
+        <button
+          onClick={() => { setFiltroTipo('pausadas'); setPaginaActual(1) }}
+          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 ${
+            filtroTipo === 'pausadas' ? 'bg-gray-600 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Pause className="w-4 h-4" /> Pausadas
         </button>
       </div>
 
@@ -743,7 +838,6 @@ export default function OrdenesInternas() {
                   <option value="Cancelada">Cancelada</option>
                 </select>
               </div>
-              {/* ✅ NUEVO: checkbox Orden Urgente */}
               <div className="flex items-end pb-2">
                 <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                   <input
@@ -841,6 +935,74 @@ export default function OrdenesInternas() {
               <button type="submit" className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 flex items-center gap-2"><Save className="w-4 h-4" /> {editingId ? 'Actualizar' : 'Guardar'}</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* ✅ Modal de Pausa con guardas: total visible, tope y pendiente en verde */}
+      {showPausarModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full">
+            <div className="p-6 border-b border-slate-200">
+              <h3 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
+                <Pause className="w-5 h-5 text-gray-600" />
+                Pausar Orden
+              </h3>
+              <p className="text-sm text-slate-500 mt-1">La orden se congelará y su hueco quedará libre para otras órdenes.</p>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Motivo de la pausa *</label>
+                <textarea
+                  value={pausarMotivo}
+                  onChange={(e) => setPausarMotivo(e.target.value)}
+                  rows={3}
+                  placeholder="Ej: Esperando repuesto importado, falta especialista, cliente no autorizó presupuesto..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-gray-500 outline-none"
+                />
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-3">
+                <div className="flex justify-between items-center text-sm">
+                  <span className="text-slate-600">Tiempo total de la orden:</span>
+                  <span className="font-semibold text-slate-800">{fmtMin(pausarTotalMin)}</span>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Minutos ya trabajados (avance)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={pausarTotalMin}
+                    value={pausarAvance}
+                    onChange={(e) => setPausarAvance(Math.min(parseInt(e.target.value) || 0, pausarTotalMin))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-gray-500 outline-none"
+                  />
+                  <p className="text-xs text-slate-500 mt-1">Solo lo que el mecánico trabajó de verdad. Orden sin tocar = 0. Máximo: {fmtMin(pausarTotalMin)}.</p>
+                </div>
+                <div className="flex justify-between items-center text-sm bg-green-50 border border-green-200 rounded-lg px-3 py-2">
+                  <span className="text-green-800">Tiempo pendiente que se programará al reanudar:</span>
+                  <span className="font-semibold text-green-800">{fmtMin(Math.max(0, pausarTotalMin - pausarAvance))}</span>
+                </div>
+              </div>
+            </div>
+            <div className="p-6 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                onClick={() => { setShowPausarModal(false); setPausarOrdenId(null) }}
+                className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={confirmarPausa}
+                disabled={pausandoOrden}
+                className="px-4 py-2 bg-gray-600 text-white rounded-lg hover:bg-gray-700 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {pausandoOrden ? (
+                  <><div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> Pausando...</>
+                ) : (
+                  <><Pause className="w-4 h-4" /> Confirmar Pausa</>
+                )}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -955,7 +1117,6 @@ export default function OrdenesInternas() {
                             </div>
                           )}
                         </td>
-                        {/* ✅ NUEVO: badge diferenciado para urgente */}
                         <td className="px-6 py-4">{getTipoOrdenBadge(o.tipo_orden, o.prioridad)}</td>
                         <td className="px-6 py-4 text-sm text-slate-600">{o.bicicleta_info}</td>
                         <td className="px-6 py-4 text-sm">
@@ -981,6 +1142,18 @@ export default function OrdenesInternas() {
                                 </button>
                                 <span className="p-2 text-slate-400" title="Orden bloqueada"><Lock className="w-4 h-4" /></span>
                               </>
+                            ) : o.estado === 'Suspendida' ? (
+                              <>
+                                <button onClick={() => setModalDetalle(o)} className="p-2 text-slate-600 hover:bg-slate-100 rounded" title="Ver detalle"><Eye className="w-4 h-4" /></button>
+                                <button
+                                  onClick={() => handleReanudar(o)}
+                                  className="p-2 text-green-600 hover:bg-green-50 rounded"
+                                  title="Reanudar orden"
+                                >
+                                  <Play className="w-4 h-4" />
+                                </button>
+                                <button onClick={() => handleCancelarOrden(o.id, o.numero_orden)} className="p-2 text-red-600 hover:bg-red-50 rounded" title="Cancelar orden"><Ban className="w-4 h-4" /></button>
+                              </>
                             ) : (
                               <>
                                 <button onClick={() => setModalDetalle(o)} className="p-2 text-slate-600 hover:bg-slate-100 rounded" title="Ver detalle"><Eye className="w-4 h-4" /></button>
@@ -990,8 +1163,19 @@ export default function OrdenesInternas() {
                                 {(o.estado === 'Pendiente' || o.estado === 'En Proceso') && (
                                   <button onClick={() => abrirModalCompletado(o)} className="p-2 text-green-600 hover:bg-green-50 rounded" title={o.mecanico_id ? 'Completar orden' : 'Asigna mecánico para poder completar'}><CheckCircle className="w-4 h-4" /></button>
                                 )}
-                                {(o.estado === 'Pendiente' || o.estado === 'En Proceso') && o.tipo_orden !== 'garantia' && (
+                                {/* ✅ Garantía ya NO bloqueada: se reprograma como orden normal (solo En Proceso truena con toast claro) */}
+                                {(o.estado === 'Pendiente' || o.estado === 'En Proceso') && (
                                   <button onClick={() => handleReprogramar(o)} className="p-2 text-purple-600 hover:bg-purple-50 rounded" title="Reprogramar (recalcular mecánico y fecha)"><RefreshCw className="w-4 h-4" /></button>
+                                )}
+                                {/* ✅ Garantía ya NO bloqueada: se pausa como orden normal */}
+                                {(o.estado === 'Pendiente' || o.estado === 'En Proceso') && (
+                                  <button
+                                    onClick={() => abrirModalPausar(o)}
+                                    className="p-2 text-gray-600 hover:bg-gray-50 rounded"
+                                    title="Pausar orden"
+                                  >
+                                    <Pause className="w-4 h-4" />
+                                  </button>
                                 )}
                                 {o.estado !== 'Cancelada' && o.estado !== 'Completada' && o.tipo_orden !== 'garantia' && (
                                   <button onClick={() => handleCancelarOrden(o.id, o.numero_orden)} className="p-2 text-red-600 hover:bg-red-50 rounded" title="Cancelar orden"><Ban className="w-4 h-4" /></button>
@@ -1016,7 +1200,7 @@ export default function OrdenesInternas() {
           titulo={`Orden ${modalDetalle.numero_orden}`}
           campos={[
             { label: 'Foto Bicicleta', value: modalDetalle.bicicleta_foto, tipo: 'imagen' },
-            { label: 'Tipo de Orden', value: modalDetalle.tipo_orden === 'garantia' ? 'Garantía' : (modalDetalle.prioridad === 3 ? 'Interna urgente' : 'Interna (Reacondicionamiento)'), tipo: 'estado' },
+            { label: 'Tipo de Orden', value: modalDetalle.tipo_orden === 'garantia' ? 'Garantía' : (modalDetalle.prioridad === 3 ? 'Interna urgente' : (modalDetalle.bicicleta_adquirida_id ? 'Interna (Reacondicionamiento)' : 'Interna (objeto/trabajo)')), tipo: 'estado' },
             { label: 'Objeto / Trabajo (interna)', value: modalDetalle.descripcion_interna || '-', tipo: 'texto' },
             { label: 'Bicicleta', value: `${modalDetalle.bicicleta_codigo} - ${modalDetalle.bicicleta_info}` },
             { label: 'Mecánico', value: modalDetalle.mecanico_nombre },
@@ -1029,6 +1213,7 @@ export default function OrdenesInternas() {
             { label: 'Diagnóstico', value: modalDetalle.diagnostico || '-', tipo: 'texto' },
             { label: 'Trabajo Realizado', value: modalDetalle.trabajo_realizado || '-', tipo: 'texto' },
             { label: 'Notas', value: modalDetalle.notas || '-', tipo: 'texto' },
+            ...(modalDetalle.motivo_suspension ? [{ label: 'Motivo de Pausa', value: modalDetalle.motivo_suspension }] : []),
             ...(modalDetalle.numero_reclamacion ? [{ label: 'Reclamación Asociada', value: modalDetalle.numero_reclamacion }] : []),
           ]}
           onClose={() => setModalDetalle(null)}

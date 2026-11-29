@@ -35,6 +35,9 @@ interface Servicio {
   tiempo_preparacion_min: number
   tiempo_ejecucion_min: number
   tiempo_limpieza_min: number
+  descuento_activo?: boolean
+  descuento_porcentaje?: number
+  descuento_costo_porcentaje?: number
 }
 interface ItemInventario {
   id: number
@@ -53,6 +56,8 @@ interface DetalleItem {
   cantidad: number
   precio_unitario: number
   subtotal: number
+  descuento_porcentaje?: number
+  descuento_costo_porcentaje?: number
 }
 
 export default function Cotizaciones() {
@@ -92,7 +97,6 @@ export default function Cotizaciones() {
     fetchCotizaciones()
   }, [paginaActual, registrosPorPagina, searchTerm])
 
-  // ✅ FCS: promesa en vivo; al editar excluye la reserva previa de ESTA cotización
   useEffect(() => {
     if (!showForm) { setPromesaPreview(null); return }
     const t = setTimeout(async () => {
@@ -186,7 +190,7 @@ export default function Cotizaciones() {
   async function fetchServicios() {
     const { data } = await supabase
       .from('servicios')
-      .select('id, nombre, precio_cliente, tiempo_preparacion_min, tiempo_ejecucion_min, tiempo_limpieza_min')
+      .select('id, nombre, precio_cliente, tiempo_preparacion_min, tiempo_ejecucion_min, tiempo_limpieza_min, descuento_activo, descuento_porcentaje, descuento_costo_porcentaje')
       .eq('activo', true)
       .order('nombre')
     setServicios(data || [])
@@ -218,7 +222,9 @@ export default function Cotizaciones() {
           descripcion: d.descripcion || '',
           cantidad: d.cantidad,
           precio_unitario: d.precio_unitario,
-          subtotal: d.subtotal
+          subtotal: d.subtotal,
+          descuento_porcentaje: d.descuento_porcentaje || 0,
+          descuento_costo_porcentaje: d.descuento_costo_porcentaje || 0
         }))
       const repuestos = (data || [])
         .filter((d: any) => d.tipo === 'repuesto')
@@ -239,15 +245,30 @@ export default function Cotizaciones() {
     }
   }
 
+  // ✅ APLICACIÓN DE DESCUENTOS: automático al agregar servicio
   function agregarServicio() {
     if (!nuevoServicio.servicio_id) { toast.error('Seleccione un servicio'); return }
     const servicio = servicios.find(s => s.id === parseInt(nuevoServicio.servicio_id))
     if (!servicio) return
     const cantidad = parseInt(nuevoServicio.cantidad) || 1
+    
+    // Aplicar descuento si está activo
+    const descPct = servicio.descuento_activo ? (servicio.descuento_porcentaje || 0) : 0
+    const descCostoPct = servicio.descuento_activo ? (servicio.descuento_costo_porcentaje || 0) : 0
+    const descPesos = servicio.precio_cliente * (descPct / 100)
+    const precioFinal = servicio.precio_cliente - descPesos
+    
     setDetalleServicios([...detalleServicios, {
       id: `s-${Date.now()}`, tipo: 'servicio', servicio_id: servicio.id, nombre: servicio.nombre,
-      descripcion: servicio.nombre, cantidad, precio_unitario: servicio.precio_cliente, subtotal: cantidad * servicio.precio_cliente
+      descripcion: servicio.nombre, cantidad, precio_unitario: precioFinal, subtotal: cantidad * precioFinal,
+      descuento_porcentaje: descPct,
+      descuento_costo_porcentaje: descCostoPct
     }])
+    
+    if (descPct > 0) {
+      toast.success(`${servicio.nombre}: descuento ${descPct}% aplicado (${formatCurrency(precioFinal)} por unidad)${descCostoPct > 0 ? ` — costo asume ${descCostoPct}%` : ''}`)
+    }
+    
     setNuevoServicio({ servicio_id: '', cantidad: '1' })
   }
 
@@ -275,9 +296,6 @@ export default function Cotizaciones() {
   const totalRepuestos = detalleRepuestos.reduce((sum, i) => sum + i.subtotal, 0)
   const granTotal = totalServicios + totalRepuestos
 
-  // ✅ CORREGIDO: formato local-seguro.
-  // Fecha pura 'YYYY-MM-DD' ya es día de calendario local → se muestra por slice (sin new Date, sin UTC).
-  // Timestamp completo (con hora, UTC) sí se convierte a local.
   function formatDate(d: string): string {
     if (!d) return '-'
     const s = String(d)
@@ -285,7 +303,6 @@ export default function Cotizaciones() {
     return new Date(s).toLocaleDateString('es-CO')
   }
 
-  // ✅ Formato de fecha sin riesgo de zona horaria (YYYY-MM-DD → DD/MM/YYYY)
   function fmtFechaPDF(f: string | null): string {
     if (!f) return ''
     const d = f.slice(0, 10)
@@ -305,7 +322,6 @@ export default function Cotizaciones() {
         .select('*')
         .eq('cotizacion_id', cotizacionId)
       if (!detalleData) return
-      // ✅ Hora de entrega real tomada de la programación (tentativa o convertida)
       let horaPromesa = ''
       const { data: progHead } = await supabase
         .from('programacion_ordenes')
@@ -362,11 +378,12 @@ export default function Cotizaciones() {
         const { default: autoTable } = await import('jspdf-autotable')
         autoTable(doc, {
           startY: startY,
-          head: [['Servicio', 'Cant.', 'P. Unit.', 'Subtotal']],
+          head: [['Servicio', 'Cant.', 'P. Unit.', 'Desc.', 'Subtotal']],
           body: serviciosDet.map((s: any) => [
             s.descripcion || 'Servicio',
             s.cantidad,
             `$${Number(s.precio_unitario || 0).toFixed(2)}`,
+            s.descuento_porcentaje > 0 ? `${s.descuento_porcentaje}%` : '—',
             `$${Number(s.subtotal || 0).toFixed(2)}`
           ]),
           theme: 'striped',
@@ -435,7 +452,6 @@ export default function Cotizaciones() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    // ✅ Guarda anti-doble-clic: evita reservas tentativas duplicadas
     if (guardando) return
     setGuardando(true)
     try {
@@ -456,19 +472,23 @@ export default function Cotizaciones() {
         cotizacionId = nuevaCot.id
         toast.success(`Cotización #${cotizacionId} registrada`)
       }
+      // ✅ Congelar descuentos en líneas de detalle
       if (detalleServicios.length > 0 && cotizacionId) {
         await supabase.from('detalle_cotizaciones').insert(detalleServicios.map(s => ({
           cotizacion_id: cotizacionId, tipo: 'servicio', servicio_id: s.servicio_id,
-          descripcion: s.nombre, cantidad: s.cantidad, precio_unitario: s.precio_unitario, subtotal: s.subtotal
+          descripcion: s.nombre, cantidad: s.cantidad, precio_unitario: s.precio_unitario, subtotal: s.subtotal,
+          descuento_porcentaje: s.descuento_porcentaje || 0,
+          descuento_costo_porcentaje: s.descuento_costo_porcentaje || 0
         })))
       }
       if (detalleRepuestos.length > 0 && cotizacionId) {
         await supabase.from('detalle_cotizaciones').insert(detalleRepuestos.map(r => ({
           cotizacion_id: cotizacionId, tipo: 'repuesto', item_inventario_id: r.item_inventario_id,
-          descripcion: r.nombre, cantidad: r.cantidad, precio_unitario: r.precio_unitario, subtotal: r.subtotal
+          descripcion: r.nombre, cantidad: r.cantidad, precio_unitario: r.precio_unitario, subtotal: r.subtotal,
+          descuento_porcentaje: 0,
+          descuento_costo_porcentaje: 0
         })))
       }
-      // ✅ FCS: reserva tentativa única y sin auto-esquiva
       if (cotizacionId) {
         const lineas = detalleServicios.filter(s => s.servicio_id).map(s => ({ servicio_id: s.servicio_id as number, cantidad: s.cantidad }))
         if (lineas.length > 0) {
@@ -548,10 +568,13 @@ export default function Cotizaciones() {
         .from('detalle_cotizaciones').select('*').eq('cotizacion_id', cotizacion.id)
       if (errorDetalle) throw errorDetalle
       if (detalleCotizacion && detalleCotizacion.length > 0) {
+        // ✅ Copiar descuentos congelados a la orden
         const { error: errorInsertDetalle } = await supabase.from('detalle_ordenes_servicio').insert(detalleCotizacion.map((d: any) => ({
           orden_id: ordenId, tipo: d.tipo, servicio_id: d.servicio_id, item_inventario_id: d.item_inventario_id,
           descripcion: d.descripcion, cantidad: d.cantidad, cantidad_usada: null, cantidad_dañada: 0,
-          estado_item: 'reservado', precio_unitario: d.precio_unitario, subtotal: d.subtotal
+          estado_item: 'reservado', precio_unitario: d.precio_unitario, subtotal: d.subtotal,
+          descuento_porcentaje: d.descuento_porcentaje || 0,
+          descuento_costo_porcentaje: d.descuento_costo_porcentaje || 0
         })))
         if (errorInsertDetalle) throw errorInsertDetalle
         const repuestos = detalleCotizacion.filter((d: any) => d.tipo === 'repuesto')
@@ -572,7 +595,6 @@ export default function Cotizaciones() {
           if (errorMovimiento) throw errorMovimiento
         }
       }
-      // ✅ FCS: convertir reserva tentativa en programación dura (o reprogramar si hubo conflicto)
       let msgPromesa = ''
       const conf = await confirmarCotizacion(cotizacion.id, ordenId)
       if (conf.ok) {
@@ -589,7 +611,6 @@ export default function Cotizaciones() {
     }
   }
 
-  // ✅ FCS: rechazar libera la capacidad reservada
   async function handleRechazarCotizacion(c: Cotizacion) {
     if (!confirm(`¿Rechazar cotización #${c.id}?\n\nSe liberará la capacidad reservada para otras órdenes.`)) return
     try {
@@ -707,7 +728,7 @@ export default function Cotizaciones() {
   }
   const fmtMin = (m: number) => `${Math.floor(m / 60)}h ${m % 60}m`
 
-  function tablaDetalle(items: DetalleItem[], onEliminar: (id: string) => void, c: { bg: string; head: string; row: string; foot: string }, total: number) {
+  function tablaDetalle(items: DetalleItem[], onEliminar: (id: string) => void, c: { bg: string; head: string; row: string; foot: string }, total: number, mostrarDescuento: boolean = false) {
     return (
       <div className={`${c.bg} rounded-lg p-3`}>
         <table className="w-full text-sm">
@@ -715,6 +736,7 @@ export default function Cotizaciones() {
             <th className="text-left py-2 text-slate-700">Descripción</th>
             <th className="text-right py-2 text-slate-700">Cant.</th>
             <th className="text-right py-2 text-slate-700">P. Unit.</th>
+            {mostrarDescuento && <th className="text-center py-2 text-slate-700">Desc.</th>}
             <th className="text-right py-2 text-slate-700">Subtotal</th>
             <th className="text-right py-2 text-slate-700"></th>
           </tr></thead>
@@ -724,6 +746,15 @@ export default function Cotizaciones() {
                 <td className="py-2 text-slate-800">{item.nombre}</td>
                 <td className="text-right py-2 text-slate-600">{item.cantidad}</td>
                 <td className="text-right py-2 text-slate-600">{formatCurrency(item.precio_unitario)}</td>
+                {mostrarDescuento && (
+                  <td className="text-center py-2">
+                    {item.descuento_porcentaje && item.descuento_porcentaje > 0 ? (
+                      <span className="px-1.5 py-0.5 bg-green-100 text-green-800 rounded text-xs">{item.descuento_porcentaje}%</span>
+                    ) : (
+                      <span className="text-slate-400 text-xs">—</span>
+                    )}
+                  </td>
+                )}
                 <td className="text-right py-2 font-medium text-slate-800">{formatCurrency(item.subtotal)}</td>
                 <td className="text-right py-2">
                   <button type="button" onClick={() => onEliminar(item.id)} className="text-red-600 hover:text-red-800"><X className="w-4 h-4" /></button>
@@ -732,7 +763,7 @@ export default function Cotizaciones() {
             ))}
           </tbody>
           <tfoot><tr className={`font-semibold text-slate-800 ${c.foot}`}>
-            <td colSpan={3} className="text-right py-2">Total:</td>
+            <td colSpan={mostrarDescuento ? 4 : 3} className="text-right py-2">Total:</td>
             <td className="text-right py-2">{formatCurrency(total)}</td>
             <td></td>
           </tr></tfoot>
@@ -792,20 +823,30 @@ export default function Cotizaciones() {
               <div className="md:col-span-2"><label className="block text-sm font-medium text-slate-700 mb-1">Notas / Observaciones</label><textarea value={formData.notas} onChange={(e) => setFormData({...formData, notas: e.target.value})} rows={2} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" /></div>
             </div>
             <div className="border-t border-slate-200 pt-4">
-              <h3 className="text-sm font-semibold text-slate-700 mb-3 flex items-center gap-2"><Wrench className="w-4 h-4" /> Servicios Técnicos</h3>
+              <h3 className="text-sm font-semibold text-slate-700 mb-3 flex items-center gap-2"><Wrench className="w-4 h-4" /> Servicios Técnicos <span className="text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded">Los descuentos activos se aplican automáticamente</span></h3>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Servicio</label>
                   <select value={nuevoServicio.servicio_id} onChange={(e) => setNuevoServicio({...nuevoServicio, servicio_id: e.target.value})} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm">
                     <option value="">Seleccionar...</option>
-                    {servicios.map(s => (<option key={s.id} value={s.id}>{s.nombre} - {formatCurrency(s.precio_cliente)}</option>))}
+                    {servicios.map(s => {
+                      const descActivo = s.descuento_activo
+                      const precioMostrar = descActivo
+                        ? (s.precio_cliente * (1 - (s.descuento_porcentaje || 0) / 100))
+                        : s.precio_cliente
+                      return (
+                        <option key={s.id} value={s.id}>
+                          {s.nombre} - {formatCurrency(precioMostrar)}
+                          {descActivo && ` (desc ${s.descuento_porcentaje}%)`}
+                        </option>
+                      )
+                    })}
                   </select>
                 </div>
                 <div><label className="block text-xs font-medium text-slate-600 mb-1">Cantidad</label><input type="number" min="1" value={nuevoServicio.cantidad} onChange={(e) => setNuevoServicio({...nuevoServicio, cantidad: e.target.value})} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm" /></div>
                 <div className="flex items-end"><button type="button" onClick={agregarServicio} className="w-full px-4 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-700 flex items-center justify-center gap-2 text-sm"><Plus className="w-4 h-4" /> Agregar</button></div>
               </div>
-              {detalleServicios.length > 0 && tablaDetalle(detalleServicios, eliminarServicio, { bg: 'bg-blue-50', head: 'border-b border-blue-200', row: 'border-b border-blue-100 last:border-0', foot: 'border-t border-blue-300' }, totalServicios)}
-              {/* ✅ FCS: promesa de entrega en vivo */}
+              {detalleServicios.length > 0 && tablaDetalle(detalleServicios, eliminarServicio, { bg: 'bg-blue-50', head: 'border-b border-blue-200', row: 'border-b border-blue-100 last:border-0', foot: 'border-t border-blue-300' }, totalServicios, true)}
               {(calculandoPromesa || promesaPreview) && (
                 <div className={`mt-3 rounded-lg p-3 text-sm ${promesaPreview?.ok ? 'bg-green-50 border border-green-200' : 'bg-amber-50 border border-amber-200'}`}>
                   {calculandoPromesa ? (

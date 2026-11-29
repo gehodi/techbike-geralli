@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { Plus, Edit, Trash2, Save, X, Search, Hammer, Clock } from 'lucide-react'
+import { Plus, Edit, Trash2, Save, X, Search, Hammer, Clock, Percent } from 'lucide-react'
 import toast from 'react-hot-toast'
 
 interface Servicio {
@@ -15,6 +15,9 @@ interface Servicio {
   requiere_especialista: boolean
   especialidad: string | null
   activo: boolean
+  descuento_activo: boolean
+  descuento_porcentaje: number
+  descuento_costo_porcentaje: number
 }
 
 export default function Servicios() {
@@ -34,7 +37,10 @@ export default function Servicios() {
     complejidad: '1',
     requiere_especialista: false,
     especialidad: '',
-    activo: true
+    activo: true,
+    descuento_activo: false,
+    descuento_porcentaje: '0',
+    descuento_costo_porcentaje: '0'
   })
 
   useEffect(() => { fetchServicios() }, [])
@@ -54,6 +60,10 @@ export default function Servicios() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     if (!formData.nombre.trim()) { toast.error('El nombre es obligatorio'); return }
+    const descPct = parseFloat(formData.descuento_porcentaje) || 0
+    const descCostoPct = parseFloat(formData.descuento_costo_porcentaje) || 0
+    if (descPct < 0 || descPct > 100) { toast.error('El descuento al cliente debe estar entre 0 y 100'); return }
+    if (descCostoPct < 0 || descCostoPct > 50) { toast.error('La parte del costo debe estar entre 0 y 50'); return }
     const data = {
       nombre: formData.nombre.trim(),
       precio_cliente: parseFloat(formData.precio_cliente) || 0,
@@ -64,13 +74,16 @@ export default function Servicios() {
       complejidad: parseInt(formData.complejidad) || 1,
       requiere_especialista: formData.requiere_especialista,
       especialidad: formData.requiere_especialista ? (formData.especialidad.trim() || null) : null,
-      activo: formData.activo
+      activo: formData.activo,
+      descuento_activo: formData.descuento_activo,
+      descuento_porcentaje: formData.descuento_activo ? descPct : 0,
+      descuento_costo_porcentaje: formData.descuento_activo ? descCostoPct : 0
     }
     try {
       if (editingId) {
         const { error } = await supabase.from('servicios').update(data).eq('id', editingId)
         if (error) throw error
-        toast.success('Servicio actualizado. Las nuevas programaciones usarán estos tiempos.')
+        toast.success('Servicio actualizado. Los descuentos nuevos se aplican solo a órdenes creadas desde ahora (las existentes conservan el valor congelado al crearlas).')
       } else {
         const { error } = await supabase.from('servicios').insert([data])
         if (error) throw error
@@ -93,10 +106,12 @@ export default function Servicios() {
       complejidad: s.complejidad?.toString() || '1',
       requiere_especialista: s.requiere_especialista || false,
       especialidad: s.especialidad || '',
-      activo: s.activo !== false
+      activo: s.activo !== false,
+      descuento_activo: s.descuento_activo || false,
+      descuento_porcentaje: s.descuento_porcentaje?.toString() || '0',
+      descuento_costo_porcentaje: s.descuento_costo_porcentaje?.toString() || '0'
     })
     setEditingId(s.id); setShowForm(true)
-    // ✅ CORREGIDO: centra la pantalla en el formulario de edición
     setTimeout(() => {
       formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }, 100)
@@ -118,7 +133,8 @@ export default function Servicios() {
     setFormData({
       nombre: '', precio_cliente: '', costo_mano_obra: '',
       tiempo_preparacion_min: '15', tiempo_ejecucion_min: '60', tiempo_limpieza_min: '15',
-      complejidad: '1', requiere_especialista: false, especialidad: '', activo: true
+      complejidad: '1', requiere_especialista: false, especialidad: '', activo: true,
+      descuento_activo: false, descuento_porcentaje: '0', descuento_costo_porcentaje: '0'
     })
     setEditingId(null); setShowForm(false)
   }
@@ -136,12 +152,24 @@ export default function Servicios() {
     parseInt(formData.tiempo_limpieza_min) || 0
   )
 
+  // Cálculos en vivo para mostrar preview del descuento
+  const precioNum = parseFloat(formData.precio_cliente) || 0
+  const costoNum = parseFloat(formData.costo_mano_obra) || 0
+  const descPctNum = parseFloat(formData.descuento_porcentaje) || 0
+  const descCostoPctNum = parseFloat(formData.descuento_costo_porcentaje) || 0
+  const descPesos = formData.descuento_activo ? precioNum * (descPctNum / 100) : 0
+  // ✅ CORREGIDO: el % del costo se aplica sobre el costo, no sobre el descuento
+  const descCostoPesos = formData.descuento_activo ? costoNum * (descCostoPctNum / 100) : 0
+  const precioFinal = precioNum - descPesos
+  const costoFinal = costoNum - descCostoPesos
+  const margen = precioFinal - costoFinal
+
   return (
     <div className="space-y-6">
       <div className="flex justify-between items-center">
         <div>
           <h1 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><Hammer className="w-6 h-6 text-blue-600" /> Servicios Técnicos</h1>
-          <p className="text-slate-500 mt-1">Catálogo de servicios con tiempos estándar para el planificador</p>
+          <p className="text-slate-500 mt-1">Catálogo de servicios con tiempos estándar y descuentos para el planificador</p>
         </div>
         <button onClick={() => { resetForm(); setShowForm(!showForm) }} className="bg-blue-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 hover:bg-blue-700">
           {showForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
@@ -225,6 +253,80 @@ export default function Servicios() {
               </label>
             </div>
 
+            {/* Descuentos */}
+            <div className="border-t border-slate-200 pt-4">
+              <h3 className="text-sm font-semibold text-slate-700 mb-3 flex items-center gap-2">
+                <Percent className="w-4 h-4" /> Descuentos (solo aplican a órdenes de cliente y cotizaciones)
+              </h3>
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4 text-xs text-amber-800">
+                Los descuentos se aplican automáticamente al crear órdenes de cliente y cotizaciones cuando están activos.
+                El valor queda <strong>congelado en la línea</strong>: si cambias el % después, las órdenes existentes conservan el valor del momento de su creación.
+                <strong> No se aplican en órdenes internas ni de garantía.</strong>
+              </div>
+              <div className="space-y-3">
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={formData.descuento_activo}
+                    onChange={(e) => setFormData({ ...formData, descuento_activo: e.target.checked })}
+                    className="w-4 h-4 accent-green-600"
+                  />
+                  <span className="font-medium">Descuento habilitado para este servicio</span>
+                </label>
+                {formData.descuento_activo && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">Descuento al cliente (%)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        value={formData.descuento_porcentaje}
+                        onChange={(e) => setFormData({ ...formData, descuento_porcentaje: e.target.value })}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-green-500 outline-none"
+                      />
+                      <p className="text-xs text-slate-500 mt-1">Se resta del precio cliente.</p>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">
+                        Parte del descuento que asume el costo (%)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="50"
+                        step="0.01"
+                        value={formData.descuento_costo_porcentaje}
+                        onChange={(e) => setFormData({ ...formData, descuento_costo_porcentaje: e.target.value })}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-green-500 outline-none"
+                      />
+                      <p className="text-xs text-slate-500 mt-1">0% = solo precio (margen absorbe todo). 1-50% = el costo comparte el descuento.</p>
+                    </div>
+                    <div className="md:col-span-2 bg-white border border-slate-200 rounded-lg p-3">
+                      <div className="text-xs font-medium text-slate-700 mb-2">Vista previa del descuento:</div>
+                      <div className="grid grid-cols-3 gap-3 text-sm">
+                        <div>
+                          <span className="text-slate-500">Cliente paga:</span>
+                          <span className="ml-2 font-semibold text-green-700">{formatCurrency(precioFinal)}</span>
+                          {descPesos > 0 && <span className="ml-1 text-xs text-red-600">(-{formatCurrency(descPesos)})</span>}
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Costo reconocido:</span>
+                          <span className="ml-2 font-semibold text-blue-700">{formatCurrency(costoFinal)}</span>
+                          {descCostoPesos > 0 && <span className="ml-1 text-xs text-red-600">(-{formatCurrency(descCostoPesos)})</span>}
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Margen por unidad:</span>
+                          <span className="ml-2 font-bold text-slate-800">{formatCurrency(margen)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
             <div className="flex gap-2 justify-end">
               <button type="button" onClick={resetForm} className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-lg">Cancelar</button>
               <button type="submit" className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center gap-2"><Save className="w-4 h-4" /> {editingId ? 'Actualizar' : 'Guardar'}</button>
@@ -241,7 +343,7 @@ export default function Servicios() {
       <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
         {loading ? (<div className="p-8 text-center text-slate-500">Cargando...</div>) : filtered.length === 0 ? (<div className="p-8 text-center text-slate-500">{searchTerm ? 'No se encontraron servicios' : 'No hay servicios registrados'}</div>) : (
           <div className="overflow-x-auto">
-            <div className="min-w-[1100px]">
+            <div className="min-w-[1300px]">
               <table className="w-full">
                 <thead className="bg-slate-50 border-b border-slate-200">
                   <tr>
@@ -252,6 +354,7 @@ export default function Servicios() {
                     <th className="text-left px-6 py-3 text-sm font-medium text-slate-700">Especialidad</th>
                     <th className="text-right px-6 py-3 text-sm font-medium text-slate-700">Precio cliente</th>
                     <th className="text-right px-6 py-3 text-sm font-medium text-slate-700">Costo M.O.</th>
+                    <th className="text-center px-6 py-3 text-sm font-medium text-slate-700">Descuento</th>
                     <th className="text-left px-6 py-3 text-sm font-medium text-slate-700">Activo</th>
                     <th className="text-right px-6 py-3 text-sm font-medium text-slate-700">Acciones</th>
                   </tr>
@@ -270,6 +373,20 @@ export default function Servicios() {
                       </td>
                       <td className="px-6 py-4 text-sm text-slate-600 text-right">{formatCurrency(s.precio_cliente)}</td>
                       <td className="px-6 py-4 text-sm text-slate-600 text-right">{formatCurrency(s.costo_mano_obra)}</td>
+                      <td className="px-6 py-4 text-sm text-center">
+                        {s.descuento_activo ? (
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span className="px-2 py-0.5 bg-green-100 text-green-800 rounded-full text-xs font-semibold flex items-center gap-1">
+                              <Percent className="w-3 h-3" /> {s.descuento_porcentaje}%
+                            </span>
+                            {s.descuento_costo_porcentaje > 0 && (
+                              <span className="text-[10px] text-slate-500">costo asume {s.descuento_costo_porcentaje}%</span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400 text-xs">—</span>
+                        )}
+                      </td>
                       <td className="px-6 py-4 text-sm">
                         {s.activo ? (<span className="px-2 py-1 bg-green-100 text-green-800 rounded-full text-xs font-medium">Activo</span>) : (<span className="px-2 py-1 bg-slate-200 text-slate-600 rounded-full text-xs font-medium">Inactivo</span>)}
                       </td>

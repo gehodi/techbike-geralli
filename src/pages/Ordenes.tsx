@@ -1,13 +1,13 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
-import { Edit, X, Search, Eye, Package, Ban, Save, Plus, Wrench, CheckCircle, AlertTriangle, Lock, Camera, Briefcase, RefreshCw } from 'lucide-react'
+import { Edit, X, Search, Eye, Package, Ban, Save, Plus, Wrench, CheckCircle, AlertTriangle, Lock, Camera, Briefcase, RefreshCw, Pause, Play } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ModalDetalle from '../components/ModalDetalle'
 import SelectorBicicletaCliente from '../components/SelectorBicicletaCliente'
 import ControlesPaginacion from '../components/ControlesPaginacion'
 import { hoyLocal } from '../utils/fechas'
-import { programarOrden, reprogramarOrden, liberarProgramacion, previewPromesa } from '../utils/scheduler'
+import { programarOrden, reprogramarOrden, liberarProgramacion, previewPromesa, pausarOrden, reanudarOrden, minutosDeOrden } from '../utils/scheduler'
 import type { ResultadoProgramacion } from '../utils/scheduler'
 
 interface OrdenServicio {
@@ -36,8 +36,10 @@ interface OrdenServicio {
   tipo_orden?: string
   bicicleta_adquirida_id?: number
   descripcion_interna?: string | null
+  motivo_suspension?: string | null
+  suspendida_desde?: string | null
+  minutos_avance_registrado?: number
 }
-
 interface Servicio {
   id: number
   nombre: string
@@ -97,6 +99,16 @@ export default function Ordenes() {
   const [bicicletasUsadas, setBicicletasUsadas] = useState<BicicletaUsada[]>([])
   const [promesaPreview, setPromesaPreview] = useState<ResultadoProgramacion | null>(null)
   const [calculandoPromesa, setCalculandoPromesa] = useState(false)
+  const [filtroPausadas, setFiltroPausadas] = useState(false)
+
+  // Estados del modal de Pausa
+  const [showPausarModal, setShowPausarModal] = useState(false)
+  const [pausarOrdenId, setPausarOrdenId] = useState<number | null>(null)
+  const [pausarMotivo, setPausarMotivo] = useState('')
+  const [pausarAvance, setPausarAvance] = useState(0)
+  const [pausarTotalMin, setPausarTotalMin] = useState(0)
+  const [pausandoOrden, setPausandoOrden] = useState(false)
+
   const [formData, setFormData] = useState({
     numero_orden: '', cliente_id: '', bicicleta_id: '', mecanico_id: '',
     estado: 'Pendiente', diagnostico: '', trabajo_realizado: '',
@@ -112,7 +124,7 @@ export default function Ordenes() {
 
   useEffect(() => {
     fetchOrdenes()
-  }, [paginaActual, registrosPorPagina, searchTerm, ordenesIndex])
+  }, [paginaActual, registrosPorPagina, searchTerm, ordenesIndex, filtroPausadas])
 
   // ✅ FCS: asistente de promesa en vivo
   useEffect(() => {
@@ -179,6 +191,8 @@ export default function Ordenes() {
         .from('ordenes_servicio')
         .select('*', { count: 'exact', head: true })
         .neq('tipo_orden', 'interna_bicicleta_usada')
+      if (filtroPausadas) countQuery = countQuery.eq('estado', 'Suspendida')
+      else countQuery = countQuery.neq('estado', 'Suspendida')
       if (orString) countQuery = countQuery.or(orString)
       const { count, error: countError } = await countQuery
       if (countError) throw countError
@@ -191,6 +205,8 @@ export default function Ordenes() {
         .neq('tipo_orden', 'interna_bicicleta_usada')
         .order('fecha_ingreso', { ascending: false })
         .range(from, to)
+      if (filtroPausadas) query = query.eq('estado', 'Suspendida')
+      else query = query.neq('estado', 'Suspendida')
       if (orString) query = query.or(orString)
       const { data, error } = await query
       if (error) throw error
@@ -384,13 +400,15 @@ export default function Ordenes() {
         await supabase.from('bicicletas_adquiridas').update({ estado: 'en_reparacion' }).eq('id', parseInt(formData.bicicleta_adquirida_id))
         fetchBicicletasUsadas()
       }
-      // ✅ FCS: programación automática al guardar
+      // ✅ CIERRE 7: edición ya no dispara el motor sobre estados congelados
       if (editingId) {
-        if (formData.estado !== 'Cancelada') {
+        if (formData.estado === 'Pendiente') {
           const r = await reprogramarOrden(editingId, 'Edición de orden', formData.mecanico_id ? parseInt(formData.mecanico_id) : undefined)
           if (r.ok) toast.success(`Orden reprogramada: entrega ${r.fechaPrometida} con ${r.mecanicoNombre}`)
           else if (detalleServicios.length === 0) toast('Orden actualizada sin programar: agrega servicios y usa Reprogramar.')
           else toast.error(r.error || 'No se pudo reprogramar')
+        } else if (formData.estado === 'En Proceso') {
+          toast('Orden en proceso: su horario queda congelado y no se reacomoda.')
         }
       } else {
         const r = await programarOrden(ordenId, { mecanicoForzado: formData.mecanico_id ? parseInt(formData.mecanico_id) : undefined })
@@ -406,6 +424,7 @@ export default function Ordenes() {
 
   async function handleEdit(o: OrdenServicio) {
     if (o.estado === 'Completada') { toast.error('No se puede editar una orden completada'); return }
+    if (o.estado === 'Suspendida') { toast.error('No se puede editar una orden pausada. Usa Reanudar primero.'); return }
     const esInterna = o.tipo_orden === 'interna_bicicleta_usada'
     setModoOrden(esInterna ? 'interna' : 'cliente')
     setFormData({
@@ -452,12 +471,69 @@ export default function Ordenes() {
     }
   }
 
+  // ✅ CIERRE 2: Reprogramar ya no se dispara sobre órdenes congeladas
   async function handleReprogramar(o: OrdenServicio) {
+    if (o.estado === 'En Proceso') {
+      toast.error('Orden en proceso: su horario está congelado y no se reprograma. Para mover su hueco hay que pausarla o cancelarla.')
+      return
+    }
     if (!confirm(`¿Reprogramar la orden ${o.numero_orden}?\n\nEl motor recalculará mecánico y fecha de entrega según la capacidad actual.`)) return
     const r = await reprogramarOrden(o.id, 'Reprogramación manual desde tabla')
     if (r.ok) toast.success(`Orden reprogramada: entrega ${r.fechaPrometida} con ${r.mecanicoNombre}`)
     else toast.error(r.error || 'No se pudo reprogramar')
     fetchOrdenes()
+  }
+
+  // ✅ CIERRE 4/5: pausa con total visible, tope y pendiente en vivo
+  async function abrirModalPausar(o: OrdenServicio) {
+    const total = await minutosDeOrden(o.id)
+    setPausarTotalMin(total)
+    setPausarOrdenId(o.id)
+    setPausarMotivo('')
+    setPausarAvance(Math.min(o.minutos_avance_registrado || 0, total))
+    setShowPausarModal(true)
+  }
+
+  async function confirmarPausa() {
+    if (!pausarOrdenId) return
+    if (!pausarMotivo.trim()) { toast.error('Ingresa el motivo de la pausa'); return }
+    setPausandoOrden(true)
+    try {
+      const avance = Math.max(0, Math.min(pausarAvance, pausarTotalMin))
+      const r = await pausarOrden(pausarOrdenId, pausarMotivo, avance, 'sistema')
+      if (r.ok) {
+        toast.success(r.aviso || 'Orden pausada. Su hueco quedó libre para otras órdenes.')
+        setShowPausarModal(false)
+        fetchOrdenes()
+      } else {
+        toast.error(r.error || 'No se pudo pausar la orden')
+      }
+    } catch (error: any) {
+      toast.error('Error al pausar: ' + error.message)
+    } finally {
+      setPausandoOrden(false)
+    }
+  }
+
+  async function handleReanudar(o: OrdenServicio) {
+    if (!confirm(`¿Reanudar la orden ${o.numero_orden}?\n\nEl motor la reinsertará en el calendario apartando solo el tiempo restante.`)) return
+    try {
+      const r = await reanudarOrden(o.id)
+      if (r.ok) {
+        if (r.restanteCero) {
+          toast('No queda tiempo pendiente por programar: marca la orden como Completada.', { duration: 6000 })
+        } else if (r.fechaPrometidaAnterior) {
+          toast(`Orden reanudada. Nueva entrega: ${r.fechaPrometida} (antes era ${r.fechaPrometidaAnterior})`, { duration: 5000 })
+        } else {
+          toast.success(`Orden reanudada: entrega ${r.fechaPrometida} con ${r.mecanicoNombre}`)
+        }
+        fetchOrdenes()
+      } else {
+        toast.error(r.error || 'No se pudo reanudar')
+      }
+    } catch (error: any) {
+      toast.error('Error al reanudar: ' + error.message)
+    }
   }
 
   async function abrirModalCompletado(orden: OrdenServicio) {
@@ -542,6 +618,8 @@ export default function Ordenes() {
       }).eq('id', completionOrdenId)
       if (errorOrden) throw errorOrden
       await supabase.from('programacion_ordenes').update({ estado: 'completada' }).eq('orden_id', completionOrdenId)
+      // ✅ CIERRE 1: tras completar, el motor recompacta el backlog en la capacidad liberada
+      await liberarProgramacion(completionOrdenId, 'Compactación tras completado')
       const ordenActual = ordenes.find(o => o.id === completionOrdenId)
       // ✅ Solo libera la bicicleta si la orden tenía bicicleta asociada
       if (ordenActual?.tipo_orden === 'interna_bicicleta_usada' && ordenActual.bicicleta_adquirida_id) {
@@ -579,6 +657,7 @@ export default function Ordenes() {
       case 'En Proceso': return 'bg-blue-100 text-blue-800'
       case 'Completada': return 'bg-green-100 text-green-800'
       case 'Cancelada': return 'bg-red-100 text-red-800'
+      case 'Suspendida': return 'bg-gray-200 text-gray-800'
       default: return 'bg-gray-100 text-gray-800'
     }
   }
@@ -603,6 +682,14 @@ export default function Ordenes() {
           <h1 className="text-2xl font-bold text-slate-800">Órdenes de Servicio</h1>
           <p className="text-slate-500 mt-1">Gestión de órdenes de trabajo</p>
         </div>
+        <button
+          onClick={() => { setFiltroPausadas(!filtroPausadas); setPaginaActual(1) }}
+          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 ${
+            filtroPausadas ? 'bg-gray-600 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Pause className="w-4 h-4" /> {filtroPausadas ? 'Viendo Pausadas' : 'Pausadas'}
+        </button>
       </div>
 
       {showForm && (
@@ -761,6 +848,74 @@ export default function Ordenes() {
         </div>
       )}
 
+      {/* ✅ Modal de Pausa con guardas: total visible, tope y pendiente en vivo */}
+      {showPausarModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full">
+            <div className="p-6 border-b border-slate-200">
+              <h3 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
+                <Pause className="w-5 h-5 text-gray-600" />
+                Pausar Orden
+              </h3>
+              <p className="text-sm text-slate-500 mt-1">La orden se congelará y su hueco quedará libre para otras órdenes.</p>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Motivo de la pausa *</label>
+                <textarea
+                  value={pausarMotivo}
+                  onChange={(e) => setPausarMotivo(e.target.value)}
+                  rows={3}
+                  placeholder="Ej: Esperando repuesto importado, falta especialista, cliente no autorizó presupuesto..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-gray-500 outline-none"
+                />
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-3">
+                <div className="flex justify-between items-center text-sm">
+                  <span className="text-slate-600">Tiempo total de la orden:</span>
+                  <span className="font-semibold text-slate-800">{fmtMin(pausarTotalMin)}</span>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Minutos ya trabajados (avance)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={pausarTotalMin}
+                    value={pausarAvance}
+                    onChange={(e) => setPausarAvance(Math.min(parseInt(e.target.value) || 0, pausarTotalMin))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-gray-500 outline-none"
+                  />
+                  <p className="text-xs text-slate-500 mt-1">Solo lo que el mecánico trabajó de verdad. Orden sin tocar = 0. Máximo: {fmtMin(pausarTotalMin)}.</p>
+                </div>
+                <div className="flex justify-between items-center text-sm bg-green-50 border border-green-200 rounded-lg px-3 py-2">
+                  <span className="text-green-800">Tiempo pendiente que se programará al reanudar:</span>
+                  <span className="font-semibold text-green-800">{fmtMin(Math.max(0, pausarTotalMin - pausarAvance))}</span>
+                </div>
+              </div>
+            </div>
+            <div className="p-6 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                onClick={() => { setShowPausarModal(false); setPausarOrdenId(null) }}
+                className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={confirmarPausa}
+                disabled={pausandoOrden}
+                className="px-4 py-2 bg-gray-600 text-white rounded-lg hover:bg-gray-700 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {pausandoOrden ? (
+                  <><div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> Pausando...</>
+                ) : (
+                  <><Pause className="w-4 h-4" /> Confirmar Pausa</>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showCompletionModal && (
         <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] overflow-y-auto">
@@ -864,6 +1019,12 @@ export default function Ordenes() {
                                 <button onClick={() => navigate(`/orden-completada/${o.id}`)} className="p-2 text-green-600 hover:bg-green-50 rounded" title="Ver detalle completo"><Eye className="w-4 h-4" /></button>
                                 <span className="p-2 text-slate-400" title="Orden bloqueada"><Lock className="w-4 h-4" /></span>
                               </>
+                            ) : o.estado === 'Suspendida' ? (
+                              <>
+                                <button onClick={() => setModalDetalle(o)} className="p-2 text-slate-600 hover:bg-slate-100 rounded" title="Ver detalle"><Eye className="w-4 h-4" /></button>
+                                <button onClick={() => handleReanudar(o)} className="p-2 text-green-600 hover:bg-green-50 rounded" title="Reanudar orden"><Play className="w-4 h-4" /></button>
+                                <button onClick={() => handleCancelarOrden(o.id, o.numero_orden)} className="p-2 text-red-600 hover:bg-red-50 rounded" title="Cancelar orden"><Ban className="w-4 h-4" /></button>
+                              </>
                             ) : (
                               <>
                                 <button onClick={() => setModalDetalle(o)} className="p-2 text-slate-600 hover:bg-slate-100 rounded" title="Ver detalle"><Eye className="w-4 h-4" /></button>
@@ -873,6 +1034,9 @@ export default function Ordenes() {
                                 )}
                                 {(o.estado === 'Pendiente' || o.estado === 'En Proceso') && (
                                   <button onClick={() => handleReprogramar(o)} className="p-2 text-purple-600 hover:bg-purple-50 rounded" title="Reprogramar (recalcular mecánico y fecha)"><RefreshCw className="w-4 h-4" /></button>
+                                )}
+                                {(o.estado === 'Pendiente' || o.estado === 'En Proceso') && (
+                                  <button onClick={() => abrirModalPausar(o)} className="p-2 text-gray-600 hover:bg-gray-50 rounded" title="Pausar orden"><Pause className="w-4 h-4" /></button>
                                 )}
                                 {o.estado !== 'Cancelada' && o.estado !== 'Completada' && (
                                   <button onClick={() => handleCancelarOrden(o.id, o.numero_orden)} className="p-2 text-red-600 hover:bg-red-50 rounded" title="Cancelar orden"><Ban className="w-4 h-4" /></button>
@@ -913,6 +1077,7 @@ export default function Ordenes() {
             { label: 'Trabajos Cotizados', value: modalDetalle.trabajos_cotizados || '-', tipo: 'texto' },
             { label: 'Trabajo Realizado', value: modalDetalle.trabajo_realizado || '-', tipo: 'texto' },
             { label: 'Notas', value: modalDetalle.notas || '-', tipo: 'texto' },
+            ...(modalDetalle.motivo_suspension ? [{ label: 'Motivo de Pausa', value: modalDetalle.motivo_suspension }] : []),
           ]}
           onClose={() => setModalDetalle(null)}
         />

@@ -1,8 +1,8 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { CalendarDays, RefreshCw, AlertTriangle, Clock, PlayCircle, Trash2, X, Flame } from 'lucide-react'
+import { CalendarDays, RefreshCw, AlertTriangle, Clock, PlayCircle, Trash2, X, Flame, Pause } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { cargarCalendario, calcularCargaRango, programarOrden, reprogramarOrden, liberarProgramacion, liberarCotizacion } from '../utils/scheduler'
+import { cargarCalendario, calcularCargaRango, programarOrden, reprogramarOrden, liberarProgramacion, liberarCotizacion, pausarOrden, minutosDeOrden } from '../utils/scheduler'
 
 interface SlotView {
   id: number
@@ -36,8 +36,34 @@ export default function Programacion() {
   const [modalSlot, setModalSlot] = useState<SlotView | null>(null)
   const [accionLoading, setAccionLoading] = useState(false)
 
+  // Estados para modal de Pausa (idéntico al de Órdenes)
+  const [showPausarModal, setShowPausarModal] = useState(false)
+  const [pausarOrdenId, setPausarOrdenId] = useState<number | null>(null)
+  const [pausarMotivo, setPausarMotivo] = useState('')
+  const [pausarAvance, setPausarAvance] = useState(0)
+  const [pausarTotalMin, setPausarTotalMin] = useState(0)
+  const [pausandoOrden, setPausandoOrden] = useState(false)
+
   useEffect(() => { fetchAll() }, [])
   useEffect(() => { fetchCarga() }, [])
+
+  // ✅ TURNO 4: refresco automático al volver a la pantalla / recuperar foco (mata el bug del F5).
+  // Patrón latest-ref: el listener se monta una vez pero siempre ejecuta la closure más reciente,
+  // sin useCallback, respetando el estilo del archivo.
+  const refrescarRef = useRef<() => void>(() => {})
+  useEffect(() => { refrescarRef.current = () => { fetchAll(); fetchCarga() } })
+  useEffect(() => {
+    const run = () => refrescarRef.current()
+    const onVis = () => { if (document.visibilityState === 'visible') run() }
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('focus', run)
+    window.addEventListener('pageshow', onVis)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('focus', run)
+      window.removeEventListener('pageshow', onVis)
+    }
+  }, [])
 
   function addDias(s: string, n: number): string {
     const p = s.split('-')
@@ -55,6 +81,7 @@ export default function Programacion() {
   }
   function fmtHora(h: string): string { return h.slice(0, 5) }
   function fmtH(min: number): string { return `${(min / 60).toFixed(1)}h` }
+  function fmtMin(m: number): string { return `${Math.floor(m / 60)}h ${m % 60}m` }
 
   async function fetchAll() {
     setLoading(true)
@@ -153,6 +180,8 @@ export default function Programacion() {
 
   async function handleReprogramar(s: SlotView) {
     if (!s.orden_id) return
+    // ✅ Regla limpia: solo En Proceso se congela (no se reprograma). Garantía/cliente/interna sí.
+    if (s.estado_orden === 'En Proceso') { toast.error('Orden en proceso: horario congelado, no se reprograma. Páusala para liberar su hueco.'); setModalSlot(null); return }
     setAccionLoading(true)
     const r = await reprogramarOrden(s.orden_id, 'Reprogramación desde Gantt')
     setAccionLoading(false)
@@ -184,6 +213,44 @@ export default function Programacion() {
     fetchAll(); fetchCarga()
   }
 
+  // ✅ GUARDA: carga total + avance ya registrado, idéntico al modal de Órdenes
+  async function abrirModalPausar(s: SlotView) {
+    if (!s.orden_id) return
+    const total = await minutosDeOrden(s.orden_id)
+    const { data: ord } = await supabase
+      .from('ordenes_servicio')
+      .select('minutos_avance_registrado')
+      .eq('id', s.orden_id)
+      .single()
+    setPausarTotalMin(total)
+    setPausarOrdenId(s.orden_id)
+    setPausarMotivo('')
+    setPausarAvance(Math.min(ord?.minutos_avance_registrado || 0, total))
+    setModalSlot(null)
+    setShowPausarModal(true)
+  }
+
+  async function confirmarPausa() {
+    if (!pausarOrdenId) return
+    if (!pausarMotivo.trim()) { toast.error('Ingresa el motivo de la pausa'); return }
+    setPausandoOrden(true)
+    try {
+      const avance = Math.max(0, Math.min(pausarAvance, pausarTotalMin))
+      const r = await pausarOrden(pausarOrdenId, pausarMotivo, avance, 'sistema')
+      if (r.ok) {
+        toast.success(r.aviso || 'Orden pausada. Su hueco quedó libre para otras órdenes.')
+        setShowPausarModal(false)
+        fetchAll(); fetchCarga()
+      } else {
+        toast.error(r.error || 'No se pudo pausar la orden')
+      }
+    } catch (error: any) {
+      toast.error('Error al pausar: ' + error.message)
+    } finally {
+      setPausandoOrden(false)
+    }
+  }
+
   function esFestivo(f: string): boolean {
     if (!cal) return false
     return cal.festivos.includes(f) || cal.festivosRecurrentes.includes(f.slice(5))
@@ -193,7 +260,6 @@ export default function Programacion() {
     return cal.ausencias.find(a => a.mecanico_id === mecId && f >= a.fecha_inicio && f <= a.fecha_fin) || null
   }
 
-  // ✅ CORREGIDO: distingue prioridad 3 (interna urgente) con color naranja/ámbar dashed
   function colorSlot(s: SlotView): string {
     if (s.esTentativa) return 'bg-amber-50 border-amber-400 border-dashed text-amber-800'
     if (s.prioridad === 1) return 'bg-purple-100 border-purple-400 text-purple-800'
@@ -345,7 +411,6 @@ export default function Programacion() {
             </table>
           </div>
         </div>
-        {/* ✅ CORREGIDO: leyenda con Interna urgente */}
         <div className="px-6 py-3 border-t border-slate-200 flex flex-wrap gap-4 text-xs text-slate-600">
           <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-blue-200 border border-blue-400" /> Cliente normal</span>
           <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-purple-200 border border-purple-400" /> VIP / Urgente</span>
@@ -377,7 +442,7 @@ export default function Programacion() {
                 </p>
               )}
             </div>
-            <div className="p-6 border-t border-slate-200 flex justify-end gap-2">
+            <div className="p-6 border-t border-slate-200 flex flex-wrap justify-end items-center gap-2">
               {modalSlot.esTentativa ? (
                 <button onClick={() => handleLiberarTentativa(modalSlot)} disabled={accionLoading} className="px-4 py-2 text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-2 disabled:opacity-50">
                   <Trash2 className="w-4 h-4" /> Liberar reserva
@@ -387,11 +452,86 @@ export default function Programacion() {
                   <button onClick={() => handleLiberar(modalSlot)} disabled={accionLoading} className="px-4 py-2 text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-2 disabled:opacity-50">
                     <Trash2 className="w-4 h-4" /> Liberar
                   </button>
-                  <button onClick={() => handleReprogramar(modalSlot)} disabled={accionLoading} className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center gap-2 disabled:opacity-50">
-                    <RefreshCw className="w-4 h-4" /> Reprogramar
+                  {modalSlot.estado_orden === 'En Proceso' ? (
+                    <span className="text-xs text-slate-500 italic">En proceso: horario congelado, no se reprograma.</span>
+                  ) : (
+                    <button onClick={() => handleReprogramar(modalSlot)} disabled={accionLoading} className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center gap-2 disabled:opacity-50">
+                      <RefreshCw className="w-4 h-4" /> Reprogramar
+                    </button>
+                  )}
+                  <button onClick={() => abrirModalPausar(modalSlot)} disabled={accionLoading} className="px-4 py-2 bg-gray-600 text-white rounded-lg hover:bg-gray-700 flex items-center gap-2 disabled:opacity-50">
+                    <Pause className="w-4 h-4" /> Pausar
                   </button>
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Pausa IDÉNTICO al de Órdenes: total + avance topado + pendiente en vivo */}
+      {showPausarModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full">
+            <div className="p-6 border-b border-slate-200">
+              <h3 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
+                <Pause className="w-5 h-5 text-gray-600" />
+                Pausar Orden
+              </h3>
+              <p className="text-sm text-slate-500 mt-1">La orden se congelará y su hueco quedará libre para otras órdenes.</p>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Motivo de la pausa *</label>
+                <textarea
+                  value={pausarMotivo}
+                  onChange={(e) => setPausarMotivo(e.target.value)}
+                  rows={3}
+                  placeholder="Ej: Esperando repuesto importado, falta especialista, cliente no autorizó presupuesto..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-gray-500 outline-none"
+                />
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-3">
+                <div className="flex justify-between items-center text-sm">
+                  <span className="text-slate-600">Tiempo total de la orden:</span>
+                  <span className="font-semibold text-slate-800">{fmtMin(pausarTotalMin)}</span>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Minutos ya trabajados (avance)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={pausarTotalMin}
+                    value={pausarAvance}
+                    onChange={(e) => setPausarAvance(Math.min(parseInt(e.target.value) || 0, pausarTotalMin))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-gray-500 outline-none"
+                  />
+                  <p className="text-xs text-slate-500 mt-1">Solo lo que el mecánico trabajó de verdad. Orden sin tocar = 0. Máximo: {fmtMin(pausarTotalMin)}.</p>
+                </div>
+                <div className="flex justify-between items-center text-sm bg-green-50 border border-green-200 rounded-lg px-3 py-2">
+                  <span className="text-green-800">Tiempo pendiente que se programará al reanudar:</span>
+                  <span className="font-semibold text-green-800">{fmtMin(Math.max(0, pausarTotalMin - pausarAvance))}</span>
+                </div>
+              </div>
+            </div>
+            <div className="p-6 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                onClick={() => { setShowPausarModal(false); setPausarOrdenId(null) }}
+                className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={confirmarPausa}
+                disabled={pausandoOrden}
+                className="px-4 py-2 bg-gray-600 text-white rounded-lg hover:bg-gray-700 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {pausandoOrden ? (
+                  <><div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> Pausando...</>
+                ) : (
+                  <><Pause className="w-4 h-4" /> Confirmar Pausa</>
+                )}
+              </button>
             </div>
           </div>
         </div>

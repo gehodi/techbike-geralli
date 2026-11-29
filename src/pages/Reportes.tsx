@@ -98,7 +98,7 @@ export default function Reportes() {
     { id: 2, titulo: 'Órdenes por Estado', descripcion: 'Listado por estado, agrupado y totalizado por tipo de orden', icono: <ClipboardList className="w-8 h-8" />, color: 'bg-green-500' },
     { id: 3, titulo: 'Detalle de Orden Completada', descripcion: 'Ver detalle completo de una orden de servicio', icono: <TrendingUp className="w-8 h-8" />, color: 'bg-purple-500' },
     { id: 4, titulo: 'Listado de Inventario', descripcion: 'Inventario completo con existencias reales', icono: <Package className="w-8 h-8" />, color: 'bg-orange-500' },
-    { id: 5, titulo: 'Órdenes por Mecánico', descripcion: 'Ingresos y mano de obra (solo completadas) por mecánico', icono: <Wrench className="w-8 h-8" />, color: 'bg-red-500' },
+    { id: 5, titulo: 'Órdenes por Mecánico', descripcion: 'Informe encabezado‑detalle con subtotales por grupo', icono: <Wrench className="w-8 h-8" />, color: 'bg-red-500' },
     { id: 6, titulo: 'Ingresos por Órdenes', descripcion: 'Informe de ingresos solo por órdenes de clientes', icono: <DollarSign className="w-8 h-8" />, color: 'bg-emerald-500' }
   ]
 
@@ -149,6 +149,8 @@ export default function Reportes() {
     return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v || 0)
   }
 
+  const pct = (v: number): string => (v > 0 ? `${v}%` : '—')
+
   const formatDate = (d: string) => d ? new Date(d).toLocaleDateString('es-CO') : '-'
   const piePagina = () => `Generado: ${new Date().toLocaleDateString('es-CO')} - Space Bike - Sistema de Gestión`
 
@@ -168,13 +170,63 @@ export default function Reportes() {
     }
   }
 
-  const manoDeObraDeOrden = (o: any): number =>
-    (o.detalle_ordenes_servicio || [])
-      .filter((d: any) => d.tipo === 'servicio')
-      .reduce((sum: number, d: any) => {
-        const costoManoObra = d.servicios && d.servicios.costo_mano_obra != null ? toNum(d.servicios.costo_mano_obra) : toNum(d.precio_unitario)
-        return sum + toNum(d.cantidad) * costoManoObra
-      }, 0)
+  // ✅ Totales por orden. Solo aplica a órdenes de CLIENTE (internas/garantía: descuentos a 0).
+  const calcServiciosOrden = (o: any) => {
+    const esCliente = (o.tipo_orden || 'cliente') === 'cliente'
+    let servBruto = 0, servNeto = 0, moBruta = 0, moNeta = 0
+    for (const d of (o.detalle_ordenes_servicio || [])) {
+      if (d.tipo !== 'servicio') continue
+      const cant = toNum(d.cantidad)
+      const precioUnit = toNum(d.precio_unitario)
+      const sub = toNum(d.subtotal)
+      const descCli = esCliente ? toNum(d.descuento_porcentaje) : 0
+      const descCos = esCliente ? toNum(d.descuento_costo_porcentaje) : 0
+      const precioBruto = descCli > 0 ? precioUnit / (1 - descCli / 100) : precioUnit
+      servBruto += cant * precioBruto
+      servNeto += sub
+      const costoBase = (d.servicios && d.servicios.costo_mano_obra != null)
+        ? toNum(d.servicios.costo_mano_obra)
+        : precioUnit
+      const costoBrutoLinea = esCliente ? costoBase : precioUnit
+      moBruta += cant * costoBrutoLinea
+      moNeta += cant * costoBrutoLinea * (1 - descCos / 100)
+    }
+    return { servBruto, servNeto, descCliente: servBruto - servNeto, moBruta, moNeta, descCosto: moBruta - moNeta }
+  }
+
+  // ✅ Desglose por línea. La DESCRIPCIÓN real va en columna 1; el número de cantidad en columna 2 (centrada).
+  const desgloseServiciosOrden = (o: any) => {
+    const esCliente = (o.tipo_orden || 'cliente') === 'cliente'
+    const out: any[] = []
+    for (const d of (o.detalle_ordenes_servicio || [])) {
+      if (d.tipo !== 'servicio') continue
+      const cant = toNum(d.cantidad)
+      const precioUnit = toNum(d.precio_unitario)
+      const descCli = esCliente ? toNum(d.descuento_porcentaje) : 0
+      const descCos = esCliente ? toNum(d.descuento_costo_porcentaje) : 0
+      const costoBase = (d.servicios && d.servicios.costo_mano_obra != null)
+        ? toNum(d.servicios.costo_mano_obra)
+        : precioUnit
+      const precioBrutoUnit = descCli > 0 ? precioUnit / (1 - descCli / 100) : precioUnit
+      const totalCliente = toNum(d.subtotal)
+      const totalMOBruto = cant * costoBase
+      const totalMONeto = totalMOBruto * (1 - descCos / 100)
+      out.push({
+        descripcion: (d.descripcion && String(d.descripcion).trim()) || (d.servicios?.nombre) || 'Servicio',
+        cant,
+        precioBrutoUnit,
+        descCli,
+        descCliLine: cant * (precioBrutoUnit - precioUnit),
+        totalCliente,
+        costoBase,
+        descCos,
+        descCosLine: totalMOBruto - totalMONeto,
+        totalMOBruto,
+        totalMONeto
+      })
+    }
+    return out
+  }
 
   const valorOrden = (o: any): number => (o.estado === 'Completada' ? o.costo_real : o.costo_estimado)
 
@@ -284,78 +336,162 @@ export default function Reportes() {
 
   const generarOrdenesMecanicoDesdeBD = async (mecanicoIdParam: number, inicio: string, fin: string) => {
     const { data: mecanico } = await supabase.from('mecanicos').select('nombres, apellidos').eq('id', mecanicoIdParam).single()
-    const { data: ordenes, error } = await supabase.from('ordenes_servicio').select(`*, clientes (nombres, apellidos), bicicletas (marca, modelo), bicicletas_adquiridas (codigo_inventario, marca, modelo), detalle_ordenes_servicio (tipo, cantidad, precio_unitario, subtotal, servicios (costo_mano_obra))`).eq('mecanico_id', mecanicoIdParam).gte('fecha_ingreso', inicio).lte('fecha_ingreso', fin)
+    const { data: ordenes, error } = await supabase.from('ordenes_servicio').select(`*, clientes (nombres, apellidos), bicicletas (marca, modelo), bicicletas_adquiridas (codigo_inventario, marca, modelo), detalle_ordenes_servicio (tipo, descripcion, cantidad, precio_unitario, subtotal, descuento_porcentaje, descuento_costo_porcentaje, servicios (costo_mano_obra, nombre))`).eq('mecanico_id', mecanicoIdParam).gte('fecha_ingreso', inicio).lte('fecha_ingreso', fin)
     if (error) throw error
     if (!ordenes || !mecanico) { toast.error('No hay datos para el rango seleccionado'); return }
-    const ordenesProcesadas = ordenes.map(o => ({ ...procesarOrdenParaReporte(o), mano_obra: manoDeObraDeOrden(o) }))
+    const ordenesProcesadas = ordenes.map(o => ({ ...procesarOrdenParaReporte(o), ...calcServiciosOrden(o) }))
     const nombreMecanico = `${mecanico.nombres} ${mecanico.apellidos}`
     const grupos = armarGrupos(ordenesProcesadas)
     if (grupos.length === 0) { toast.error('No hay órdenes para este mecánico en el rango'); return }
-    const doc = new jsPDF()
+
+    const doc = new jsPDF('l', 'mm', 'a4')
     doc.setFontSize(16)
-    doc.text('ÓRDENES ASIGNADAS POR MECÁNICO', 14, 16)
+    doc.text('ÓRDENES POR MECÁNICO — INFORME ENCABEZADO / DETALLE', 14, 16)
     doc.setFontSize(11)
     doc.text(`Mecánico: ${nombreMecanico}`, 14, 24)
     doc.text(`Rango de ingreso: ${inicio} al ${fin}`, 14, 30)
     doc.setFontSize(9)
     doc.text(piePagina(), 14, 36)
-    doc.setFontSize(8)
+    doc.setFontSize(7.5)
     doc.setTextColor(120, 120, 120)
-    doc.text('Nota: filas en color = órdenes NO completadas (informativas). Solo las COMPLETADAS acumulan.', 14, 41)
-    doc.text('La mano de obra a pagar corresponde SOLO a órdenes de cliente; internas/garantía se administran con el subtotal de su grupo.', 14, 45)
+    doc.text('Lectura por orden: ENCABEZADO (orden + totales) → una fila por SERVICIO (descripción real) → TOTAL DE LA ORDEN (suma de sus servicios).', 14, 41)
+    doc.text('Columnas aditivas: Precio Bruto − Desc.Cli$ = Ingreso Neto ‖ Costo M.O. Bruto − Desc.Cos$ = Costo M.O. Neto.', 14, 45)
+    doc.text('NO sume Costo Bruto con Costo Neto: son el antes/después del descuento al costo. Repuestos no pagan M.O. (no aparecen).', 14, 49)
+    doc.text('Filas de color = órdenes NO completadas (informativas). SUBTOTAL DE GRUPO y TOTAL GENERAL acumulan SOLO completadas.', 14, 53)
     doc.setTextColor(0, 0, 0)
-    let y = 50
-    let ingresosCliente = 0
-    let costoInterno = 0
-    let manoObraTotal = 0
+    let y = 58
+
+    // ✅ 11 columnas (sin Margen). "Cant." centrada: solo lleva el número; el texto va en "Servicio / Detalle".
+    const COLS = ['N° Orden', 'Servicio / Detalle', 'Cant.', 'Precio Bruto', 'Desc.Cli %', 'Desc.Cli $', 'Ingreso Neto', 'Costo M.O. Bruto', 'Desc.Cos %', 'Desc.Cos $', 'Costo M.O. Neto']
+    const COLW = {
+      0: { cellWidth: 20, fontStyle: 'bold' as const },
+      1: { cellWidth: 'auto' as const },
+      2: { cellWidth: 10, halign: 'center' as const },
+      3: { cellWidth: 20, halign: 'right' as const },
+      4: { cellWidth: 12, halign: 'center' as const },
+      5: { cellWidth: 16, halign: 'right' as const },
+      6: { cellWidth: 20, halign: 'right' as const },
+      7: { cellWidth: 20, halign: 'right' as const },
+      8: { cellWidth: 12, halign: 'center' as const },
+      9: { cellWidth: 16, halign: 'right' as const },
+      10: { cellWidth: 20, halign: 'right' as const }
+    }
+
+    const ceroTot = () => ({ precioBruto: 0, descCli$: 0, ingresoNeto: 0, costoBruto: 0, descCos$: 0, costoNeto: 0 })
+    const sumaTot = (acc: any, o: any) => {
+      acc.precioBruto += o.servBruto
+      acc.descCli$ += o.descCliente
+      acc.ingresoNeto += o.servNeto
+      acc.costoBruto += o.moBruta
+      acc.descCos$ += o.descCosto
+      acc.costoNeto += o.moNeta
+    }
+    // fila de totales: c0,c1,c2 vacías (las pone quien llama), c3..c10 los 6 montos con sus % vacíos
+    const filaTot = (t: any) => [money(t.precioBruto), '', money(t.descCli$), money(t.ingresoNeto), money(t.costoBruto), '', money(t.descCos$), money(t.costoNeto)]
+
+    const bloqueOrden = (o: any, colorGrupo: [number, number, number]) => {
+      const sv = desgloseServiciosOrden(o)
+      const body: any[] = []
+      const tipos: ('h' | 'd' | 't')[] = []
+      // ENCABEZADO: descriptor en col.1, número de servicios centrado en col.2
+      body.push([
+        o.numero_orden || 'S/N',
+        `Cliente: ${o.cliente_nombre}  |  Bici: ${o.bicicleta_info}  |  Estado: ${o.estado}  |  ${sv.length} servicio(s)`,
+        String(sv.length),
+        money(o.servBruto), '', money(o.descCliente), money(o.servNeto),
+        money(o.moBruta), '', money(o.descCosto), money(o.moNeta)
+      ])
+      tipos.push('h')
+      if (sv.length === 0) {
+        body.push(['', '   (sin servicios de mano de obra en esta orden)', '0', money(0), '', money(0), money(0), money(0), '', money(0), money(0)])
+        tipos.push('d')
+      } else {
+        for (const s of sv) {
+          body.push([
+            '', `   ${s.descripcion}`, String(s.cant),
+            money(s.cant * s.precioBrutoUnit), pct(s.descCli), money(s.descCliLine), money(s.totalCliente),
+            money(s.totalMOBruto), pct(s.descCos), money(s.descCosLine), money(s.totalMONeto)
+          ])
+          tipos.push('d')
+        }
+      }
+      const t = sv.reduce((a, s) => ({
+        precioBruto: a.precioBruto + s.cant * s.precioBrutoUnit,
+        descCli$: a.descCli$ + s.descCliLine,
+        ingresoNeto: a.ingresoNeto + s.totalCliente,
+        costoBruto: a.costoBruto + s.totalMOBruto,
+        descCos$: a.descCos$ + s.descCosLine,
+        costoNeto: a.costoNeto + s.totalMONeto
+      }), ceroTot())
+      body.push([
+        'TOTAL', `   Suma de ${sv.length} servicio(s) de ${o.numero_orden || 'S/N'}`, String(sv.reduce((a, s) => a + s.cant, 0)),
+        money(t.precioBruto), '', money(t.descCli$), money(t.ingresoNeto),
+        money(t.costoBruto), '', money(t.descCos$), money(t.costoNeto)
+      ])
+      tipos.push('t')
+      autoTable(doc, {
+        startY: y,
+        head: [COLS],
+        body,
+        styles: { fontSize: 7, cellPadding: 1.6 },
+        headStyles: { fillColor: [71, 85, 105], fontSize: 6.5 },
+        columnStyles: COLW,
+        didParseCell: (data: any) => {
+          if (data.section !== 'body') return
+          const tt = tipos[data.row.index]
+          if (tt === 'h') { data.cell.styles.fillColor = colorGrupo; data.cell.styles.textColor = [255, 255, 255]; data.cell.styles.fontStyle = 'bold' }
+          else if (tt === 't') { data.cell.styles.fillColor = [226, 232, 240]; data.cell.styles.fontStyle = 'bold' }
+          else { data.cell.styles.fillColor = [255, 255, 255] }
+        }
+      })
+      y = (doc as any).lastAutoTable.finalY + 5
+    }
+
+    const totalGeneral = ceroTot()
     let totalOrdenes = 0
     let totalCompletadas = 0
     for (const g of grupos) {
-      const completadas = g.items.filter(o => o.estado === 'Completada')
-      const montoCompletadas = completadas.reduce((s, o) => s + o.costo_real, 0)
-      const manoObraCompletadas = completadas.reduce((s, o) => s + o.mano_obra, 0)
-      totalOrdenes += g.items.length
-      totalCompletadas += completadas.length
-      if (g.key === 'cliente') { ingresosCliente += montoCompletadas; manoObraTotal += manoObraCompletadas }
-      else { costoInterno += montoCompletadas }
       doc.setFontSize(12)
       doc.setTextColor(g.color[0], g.color[1], g.color[2])
       doc.text(g.titulo, 14, y)
       doc.setTextColor(0, 0, 0)
+      y += 4
+      const subtotal = ceroTot()
+      let compCount = 0
+      for (const o of g.items) {
+        bloqueOrden(o, g.color)
+        totalOrdenes++
+        if (o.estado === 'Completada') { totalCompletadas++; compCount++; sumaTot(subtotal, o); sumaTot(totalGeneral, o) }
+      }
+      // SUBTOTAL DEL GRUPO: número de órdenes completadas centrado en col.2
       autoTable(doc, {
-        startY: y + 3,
-        head: [['N° Orden', 'Cliente / Ref.', 'Bicicleta', 'Estado', 'Mano de Obra', 'Costo Real']],
-        body: g.items.map(o => [o.numero_orden || 'S/N', o.cliente_nombre, o.bicicleta_info, o.estado, money(o.mano_obra), money(o.costo_real)]),
-        foot: [[{ content: `Acumulado SOLO COMPLETADAS (${completadas.length} de ${g.items.length} órdenes):`, colSpan: 4, styles: { halign: 'right' } }, { content: money(manoObraCompletadas), styles: { halign: 'right' } }, { content: money(montoCompletadas), styles: { halign: 'right' } }]],
-        styles: { fontSize: 9 },
-        headStyles: { fillColor: g.color },
-        footStyles: { fillColor: [240, 240, 240], textColor: [0, 0, 0], fontStyle: 'bold' },
+        startY: y,
+        body: [[`SUBTOTAL ${g.key.toUpperCase()}`, `Órdenes completadas del grupo: ${compCount}`, String(compCount), ...filaTot(subtotal)]],
+        styles: { fontSize: 8, cellPadding: 2, fontStyle: 'bold' },
+        columnStyles: COLW,
         didParseCell: (data: any) => {
           if (data.section !== 'body') return
-          const orden = g.items[data.row.index]
-          if (!orden || orden.estado === 'Completada') return
-          if (orden.estado === 'Cancelada') { data.cell.styles.fillColor = [248, 215, 215]; data.cell.styles.textColor = [155, 44, 44] }
-          else { data.cell.styles.fillColor = [255, 240, 200]; data.cell.styles.textColor = [146, 100, 8] }
+          data.cell.styles.fillColor = [203, 213, 225]
+          data.cell.styles.fontStyle = 'bold'
         }
       })
-      y = (doc as any).lastAutoTable.finalY + 10
+      y = (doc as any).lastAutoTable.finalY + 8
     }
+    // TOTAL GENERAL
     autoTable(doc, {
       startY: y,
-      head: [['RESUMEN POR TIPO DE ORDEN', 'Órdenes', 'Completadas', 'Mano de Obra', 'Monto Completadas']],
-      body: grupos.map(g => { const comp = g.items.filter(o => o.estado === 'Completada'); return [g.titulo, String(g.items.length), String(comp.length), money(comp.reduce((s, o) => s + o.mano_obra, 0)), money(comp.reduce((s, o) => s + o.costo_real, 0))] }),
-      foot: [
-        [{ content: `TOTAL ÓRDENES: ${totalOrdenes} | COMPLETADAS: ${totalCompletadas}`, colSpan: 5, styles: { halign: 'center' } }],
-        [{ content: 'INGRESOS REALES (solo órdenes de cliente):', colSpan: 4, styles: { halign: 'right' } }, { content: money(ingresosCliente), styles: { halign: 'right' } }],
-        [{ content: 'COSTO INTERNO (internas + garantía completadas):', colSpan: 4, styles: { halign: 'right' } }, { content: money(costoInterno), styles: { halign: 'right' } }],
-        [{ content: 'TOTAL MANO DE OBRA A PAGAR AL MECÁNICO (solo órdenes de cliente):', colSpan: 4, styles: { halign: 'right' } }, { content: money(manoObraTotal), styles: { halign: 'right' } }]
-      ],
-      styles: { fontSize: 9 },
-      headStyles: { fillColor: [51, 65, 85] },
-      footStyles: { fillColor: [240, 240, 240], textColor: [0, 0, 0], fontStyle: 'bold' }
+      body: [['TOTAL GENERAL', `Órdenes completadas (todos los grupos): ${totalCompletadas}`, String(totalCompletadas), ...filaTot(totalGeneral)]],
+      styles: { fontSize: 9, cellPadding: 2.5, fontStyle: 'bold' },
+      columnStyles: COLW,
+      didParseCell: (data: any) => {
+        if (data.section !== 'body') return
+        data.cell.styles.fillColor = [51, 65, 85]
+        data.cell.styles.textColor = [255, 255, 255]
+        data.cell.styles.fontStyle = 'bold'
+      }
     })
     doc.save(`Ordenes_Mecanico_${nombreMecanico.replace(/\s+/g, '_')}_${inicio}_a_${fin}.pdf`)
-    toast.success('Reporte por mecánico generado (pago solo de órdenes de cliente)')
+    toast.success('Reporte por mecánico generado (cantidades centradas, sin margen)')
   }
 
   const generarIngresosDesdeBD = async (inicio: string, fin: string) => {
@@ -377,9 +513,10 @@ export default function Reportes() {
     doc.text(`Rango de entrega: ${inicio} al ${fin}`, 14, 24)
     doc.setFontSize(9)
     doc.text('Incluye únicamente órdenes de servicio a clientes (las internas y garantías no generan ingreso).', 14, 30)
-    doc.text(piePagina(), 14, 36)
+    doc.text('Los servicios ya están netos del descuento al cliente congelado en la línea; los repuestos no llevan descuento.', 14, 34)
+    doc.text(piePagina(), 14, 40)
     autoTable(doc, {
-      startY: 42,
+      startY: 46,
       head: [['N° Orden', 'Cliente', 'Bicicleta', 'Entrega', 'Servicios', 'Repuestos', 'Total']],
       body: procesadas.map(o => [o.numero_orden || 'S/N', o.cliente_nombre, o.bicicleta_info, formatDate(o.fecha_entrega_real), money(o.total_servicios), money(o.total_repuestos), money(o.costo_real)]),
       foot: [[{ content: `Servicios: ${money(totalServ)} | Repuestos: ${money(totalRep)} | TOTAL INGRESOS:`, colSpan: 6, styles: { halign: 'right' } }, { content: money(granTotal), styles: { halign: 'right' } }]],

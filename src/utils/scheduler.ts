@@ -7,7 +7,10 @@ import { hoyLocal, fechaLocalISO } from './fechas'
 // de mejor a peor sobre ocupación acumulada => compactación inherente,
 // sin slots fantasma, mismo input = mismo Gantt.
 // Jerarquía: 1 VIP > 2 Cliente/Cotización > 3 Interna urgente > 4 Interna normal.
-// Inamovibles: órdenes 'En Proceso' (trabajo iniciado) se conservan fijos.
+// Inamovibles: órdenes 'En Proceso' (trabajo iniciado) se conservan fijas.
+// Pausar/Reanudar: estado 'Suspendida' + minutos de avance => al reanudar
+//   el motor aparta solo el restante (total - avance).
+// Guardas: avance topado al total; restante 0 => aviso claro (restanteCero).
 // Anti-hang: 1 replanificación por operación + lecturas/escrituras EN LOTE.
 // =====================================================
 
@@ -44,6 +47,8 @@ export interface ResultadoProgramacion {
   mecanicoId?: number
   mecanicoNombre?: string
   fechaPrometida?: string
+  fechaPrometidaAnterior?: string
+  restanteCero?: boolean
   minutosTotales?: number
   slots?: SlotCalc[]
   desplazadas?: number[]
@@ -190,6 +195,11 @@ function simular(cal: Calendario, ocup: Ocupacion, mecanicoId: number, T: number
   return slots
 }
 function mejorEn(cal: Calendario, ocup: Ocupacion, mecanicos: Mec[], T: number, fechaBase: string): { mec: Mec; slots: SlotCalc[] } | null {
+  if (T <= 0) {
+    const m = mecanicos[0]
+    if (!m) return null
+    return { mec: m, slots: [] }
+  }
   let mejor: { mec: Mec; slots: SlotCalc[] } | null = null
   let mejorFin = ''
   for (const m of mecanicos) {
@@ -224,6 +234,10 @@ function planificar(cal: Calendario, inamovibles: Ocupacion, items: Item[], todo
     const mecanicos = it.mecanicoForzado ? todosMec.filter((m) => m.id === it.mecanicoForzado) : todosMec
     const r = mejorEn(cal, ocup, mecanicos, it.T, hoyLocal())
     if (!r) { sinAsignar.push(it.clave); continue }
+    if (r.slots.length === 0) {
+      asig.set(it.clave, { mec: r.mec, slots: [], T: it.T, prometida: '' })
+      continue
+    }
     const u = r.slots[r.slots.length - 1]
     asig.set(it.clave, { mec: r.mec, slots: r.slots, T: it.T, prometida: u.fecha })
     inyectar(ocup, r.mec.id, r.slots)
@@ -263,7 +277,7 @@ function duracionDesdeDetalles(det: { cantidad: number; servicio_id: number }[],
 async function cargarReubicables(cal: Calendario, buffer: number, excluir: Set<string>): Promise<{ items: Item[]; srvMap: Map<number, any> }> {
   const [srvR, ordsR, cotsR] = await Promise.all([
     supabase.from('servicios').select('id, tiempo_preparacion_min, tiempo_ejecucion_min, tiempo_limpieza_min'),
-    supabase.from('ordenes_servicio').select('id, prioridad, fecha_ingreso').eq('estado', 'Pendiente'),
+    supabase.from('ordenes_servicio').select('id, prioridad, fecha_ingreso, minutos_avance_registrado').eq('estado', 'Pendiente'),
     supabase.from('cotizaciones').select('id, fecha_cotizacion').eq('estado', 'Pendiente')
   ])
   const srvMap = new Map((srvR.data || []).map((s: any) => [s.id, s]))
@@ -299,8 +313,10 @@ async function cargarReubicables(cal: Calendario, buffer: number, excluir: Set<s
   for (const o of ordsR.data || []) {
     const clave = `O${o.id}`
     if (excluir.has(clave)) continue
-    const T = duracionDesdeDetalles(porOrden.get(o.id) || [], srvMap, buffer)
-    if (T <= 0) continue
+    const total = duracionDesdeDetalles(porOrden.get(o.id) || [], srvMap, buffer)
+    if (total <= 0) continue
+    const avance = o.minutos_avance_registrado || 0
+    const T = Math.max(0, total - avance)
     items.push({ kind: 'O', id: o.id, prioridad: o.prioridad ?? 2, T, fechaBase: String(o.fecha_ingreso || hoy).slice(0, 10), clave })
   }
   for (const c of cotsVigentes) {
@@ -332,6 +348,7 @@ async function commit(_cal: Calendario, asig: Map<string, Asignacion>, items: It
   const filasHead = items.map((it) => {
     const a = asig.get(it.clave)
     if (!a) return null
+    if (a.slots.length === 0) return null
     return {
       orden_id: it.kind === 'O' ? it.id : null,
       cotizacion_id: it.kind === 'C' ? it.id : null,
@@ -355,7 +372,7 @@ async function commit(_cal: Calendario, asig: Map<string, Asignacion>, items: It
   const filasSlot: any[] = []
   for (const it of items) {
     const a = asig.get(it.clave)
-    if (!a) continue
+    if (!a || a.slots.length === 0) continue
     const hid = it.kind === 'O' ? headByO.get(it.id) : headByC.get(it.id)
     if (hid == null) continue
     for (const sl of a.slots) filasSlot.push({ programacion_id: hid, mecanico_id: a.mec.id, fecha: sl.fecha, hora_inicio: hhmm(sl.inicio), hora_fin: hhmm(sl.fin), minutos: sl.minutos, secuencia: sl.secuencia })
@@ -365,7 +382,7 @@ async function commit(_cal: Calendario, asig: Map<string, Asignacion>, items: It
   const idsO = items.filter((i) => i.kind === 'O').map((i) => i.id)
   await chunked(idsO, async (oid) => {
     const a = asig.get(`O${oid}`)
-    if (!a) return
+    if (!a || a.slots.length === 0) return
     await supabase.from('ordenes_servicio').update({ mecanico_id: a.mec.id, fecha_entrega_estimada: a.prometida }).eq('id', oid)
   })
   const idsC = items.filter((i) => i.kind === 'C').map((i) => i.id)
@@ -378,7 +395,7 @@ async function commit(_cal: Calendario, asig: Map<string, Asignacion>, items: It
   const aud: any[] = []
   for (const it of items) {
     const a = asig.get(it.clave)
-    if (!a) continue
+    if (!a || a.slots.length === 0) continue
     const hid = it.kind === 'O' ? headByO.get(it.id) : headByC.get(it.id)
     if (hid == null) continue
     aud.push({ programacion_id: hid, accion: 'replanificacion', detalle: { item: it.clave, mecanico_id: a.mec.id, minutos: a.T, prometida: a.prometida } })
@@ -397,7 +414,7 @@ async function replanificarTodo(pin?: { clave: string; mecanicoForzado?: number 
     cargarReubicables(cal, buffer, ex)
   ])
   const mecanicos = (todosR.data || []) as Mec[]
-  let items = rec.items
+  const items = rec.items
   if (pin) {
     const it = items.find((i) => i.clave === pin.clave)
     if (it && pin.mecanicoForzado) it.mecanicoForzado = pin.mecanicoForzado
@@ -407,7 +424,7 @@ async function replanificarTodo(pin?: { clave: string; mecanicoForzado?: number 
   return { asig, sinAsignar, items }
 }
 
-function resDe(asig: Map<string, Asignacion>, clave: string, sinAsignar: string[], _items: Item[], avisoExtra?: string): ResultadoProgramacion {
+function resDe(asig: Map<string, Asignacion>, clave: string, sinAsignar: string[], _items: Item[], avisoExtra?: string, fechaAnterior?: string): ResultadoProgramacion {
   const a = asig.get(clave)
   if (!a) {
     const msg = sinAsignar.includes(clave)
@@ -415,7 +432,7 @@ function resDe(asig: Map<string, Asignacion>, clave: string, sinAsignar: string[
       : 'Ítem no encontrado en el backlog activo.'
     return { ok: false, error: msg }
   }
-  return {
+  const res: ResultadoProgramacion = {
     ok: true,
     aviso: avisoExtra,
     mecanicoId: a.mec.id,
@@ -425,10 +442,15 @@ function resDe(asig: Map<string, Asignacion>, clave: string, sinAsignar: string[
     slots: a.slots,
     desplazadas: []
   }
+  if (fechaAnterior && a.prometida && a.prometida > fechaAnterior) {
+    res.fechaPrometidaAnterior = fechaAnterior
+    res.aviso = (avisoExtra ? avisoExtra + ' ' : '') + `La nueva entrega (${a.prometida}) es posterior a la anterior (${fechaAnterior}).`
+  }
+  return res
 }
 
 // =====================================================
-// WRAPPERS (firmas idénticas a las que importan los .tsx)
+// WRAPPERS PÚBLICOS
 // =====================================================
 
 export async function programarOrden(ordenId: number, opts?: { mecanicoForzado?: number; permitirDesplazar?: boolean; motivo?: string }): Promise<ResultadoProgramacion> {
@@ -465,6 +487,71 @@ export async function confirmarCotizacion(cotizacionId: number, ordenId: number)
   return resDe(asig, `O${ordenId}`, sinAsignar, items)
 }
 
+// =====================================================
+// PAUSAR / REANUDAR con guardas
+// =====================================================
+
+export async function pausarOrden(ordenId: number, motivo: string, minutosAvance: number, usuario: string): Promise<ResultadoProgramacion> {
+  const total = await minutosDeOrden(ordenId)
+  const pedido = Math.max(0, Math.round(minutosAvance))
+  const avance = Math.min(pedido, total)
+  const { error } = await supabase.from('ordenes_servicio').update({
+    estado: 'Suspendida',
+    motivo_suspension: motivo,
+    suspendida_desde: new Date().toISOString(),
+    suspendida_por: usuario,
+    minutos_avance_registrado: avance
+  }).eq('id', ordenId)
+  if (error) return { ok: false, error: 'No se pudo suspender: ' + error.message }
+
+  await replanificarTodo(undefined, new Set([`O${ordenId}`]))
+  void Promise.resolve(supabase.from('auditoria_programacion').insert({
+    programacion_id: null as any,
+    accion: 'suspension',
+    detalle: { orden_id: ordenId, motivo, minutos_avance: avance, usuario }
+  })).catch(() => {})
+
+  const aviso = pedido > total
+    ? `Orden suspendida. El avance se ajustó al total de la orden (${avance} de ${pedido} min pedidos).`
+    : 'Orden suspendida. Su hueco quedó libre para otras órdenes.'
+  return { ok: true, aviso, minutosTotales: total }
+}
+
+export async function reanudarOrden(ordenId: number): Promise<ResultadoProgramacion> {
+  const { data: antes } = await supabase
+    .from('ordenes_servicio')
+    .select('fecha_entrega_estimada, minutos_avance_registrado')
+    .eq('id', ordenId)
+    .single()
+  const fechaAnterior = (antes?.fecha_entrega_estimada || '').slice(0, 10)
+  const total = await minutosDeOrden(ordenId)
+  const avance = antes?.minutos_avance_registrado || 0
+  const restante = Math.max(0, total - avance)
+
+  const { error } = await supabase.from('ordenes_servicio').update({
+    estado: 'Pendiente',
+    motivo_suspension: null,
+    suspendida_desde: null,
+    suspendida_por: null
+  }).eq('id', ordenId)
+  if (error) return { ok: false, error: 'No se pudo reanudar: ' + error.message }
+
+  const { asig, sinAsignar, items } = await replanificarTodo()
+  void Promise.resolve(supabase.from('auditoria_programacion').insert({
+    programacion_id: null as any,
+    accion: 'reanudacion',
+    detalle: { orden_id: ordenId, restante }
+  })).catch(() => {})
+
+  const res = resDe(asig, `O${ordenId}`, sinAsignar, items, undefined, fechaAnterior)
+  if (res.ok && restante <= 0) {
+    res.restanteCero = true
+    res.aviso = 'No queda tiempo pendiente por programar: marca la orden como Completada.'
+  }
+  return res
+}
+
+// preview SIN escribir: mismo planificador + ítem hipotético => crear == editar == reprogramar
 export async function previewPromesa(lineas: LineaServicio[], prioridad: number, serviciosCache: any[], excluirCotizacion?: number): Promise<ResultadoProgramacion> {
   const cal = await cargarCalendario()
   const buffer = cal.config.minutos_buffer
